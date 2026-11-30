@@ -1156,7 +1156,7 @@ const BACKEND_VERSION = process.env.APP_VERSION || (() => {
 
 // Roles that should see the "nueva versión" bar for this backend deployment. [] = everyone.
 // Set it before a deploy that only affects some roles, and put it back to [] on the next one.
-const UPDATE_ROLES = ["fabric_warehouse"];
+const UPDATE_ROLES = ["engineer"];
 
 // Public on purpose: returns only the version and roles, so every role (including the TVs) can check it
 app.get("/api/version", (req, res) => {
@@ -4997,12 +4997,54 @@ app.delete("/api/run/:runId", authenticateToken, async (req, res) => {
 });
 
 
-// ----------------------------------------------------------------------
-// 14. DUPLICATE RUN ENDPOINT (from server.js)
-// ----------------------------------------------------------------------
 // Copy lock: only runs whose run_date is within the last N days (plant time)
 // can be duplicated. Kept in sync with COPY_WINDOW_DAYS in SavedRunsViewer.jsx.
 const COPY_WINDOW_DAYS = 14;
+
+// Real SAM of a style, taken from the most recent saved (non-draft) run where
+// that style was actually produced, on any line. Used when a run is copied to a
+// different style, so the copy doesn't inherit the SAM of the style that was
+// running on the source line. Returns null when the style has no history.
+async function resolveStyleHistorySam(client, style) {
+  if (!style || String(style).trim() === "") return null;
+  const r = await client.query(
+    `SELECT sam_minutes, line_no, to_char(run_date, 'YYYY-MM-DD') AS run_date
+       FROM line_runs
+      WHERE UPPER(TRIM(style)) = UPPER(TRIM($1))
+        AND sam_minutes > 0
+        AND COALESCE(is_draft, false) = false
+      ORDER BY run_date DESC, updated_at DESC
+      LIMIT 1`,
+    [String(style)]
+  );
+  if (r.rows.length === 0) return null;
+  return {
+    sam: parseFloat(r.rows[0].sam_minutes),
+    lineNo: r.rows[0].line_no,
+    runDate: r.rows[0].run_date,
+  };
+}
+
+// Decide which SAM a copied run should use:
+//   1. same style as the source run  -> the source run's SAM
+//   2. style history on any line     -> that SAM
+//   3. the work order's SAM          -> that SAM
+//   4. nothing found                 -> source SAM (flagged as "source_fallback")
+async function resolveCopySam(client, { srcStyle, srcSam, style, workOrderId, lineNo, runDate }) {
+  const same =
+    String(style || "").trim().toUpperCase() === String(srcStyle || "").trim().toUpperCase();
+  if (same) return { sam: parseFloat(srcSam), source: "source_run" };
+
+  const hist = await resolveStyleHistorySam(client, style);
+  if (hist && hist.sam > 0) {
+    return { sam: hist.sam, source: "style_history", lineNo: hist.lineNo, runDate: hist.runDate };
+  }
+
+  const orderSam = await resolveOrderSam(client, { workOrderId, lineNo, runDate, style });
+  if (orderSam > 0) return { sam: orderSam, source: "work_order" };
+
+  return { sam: parseFloat(srcSam), source: "source_fallback" };
+}
 
 app.post("/api/duplicate-run/:runId", authenticateToken, async (req, res) => {
   const client = await pool.connect();
@@ -5058,6 +5100,18 @@ app.post("/api/duplicate-run/:runId", authenticateToken, async (req, res) => {
         ? String(newColor).trim()
         : (src.color || "");
 
+    // SAM of the style being produced, not of whatever ran on the source line.
+    const samInfo = await resolveCopySam(client, {
+      srcStyle: src.style,
+      srcSam: src.sam_minutes,
+      style: styleToUse,
+      workOrderId: workOrderId || null,
+      lineNo: newLineNo || src.line_no,
+      runDate: newDate,
+    });
+    const samToUse = samInfo.sam;
+    const samChanged = Math.abs(samToUse - (parseFloat(src.sam_minutes) || 0)) > 0.001;
+
     const newRunRes = await client.query(
       `INSERT INTO line_runs
          (line_no, run_date, style, color, operators_count, working_hours,
@@ -5071,7 +5125,7 @@ app.post("/api/duplicate-run/:runId", authenticateToken, async (req, res) => {
         colorToUse,
         src.operators_count,
         src.working_hours,
-        src.sam_minutes,
+        samToUse,
         src.efficiency,
         src.target_pcs,
         src.target_per_hour,
@@ -5159,12 +5213,26 @@ app.post("/api/duplicate-run/:runId", authenticateToken, async (req, res) => {
       }
     }
 
+    // 6b. Different SAM than the source: the copied targets were computed with
+    //     the old SAM, so recompute target_pcs, target_per_hour and slot targets.
+    if (samChanged) {
+      await recalcRunTargets(client, newRunId, src.working_hours);
+    }
+
     // 7. Same style already on that line/day (other color or other work order):
     //    same crew, so the copy takes that crew's hours instead of the source's.
     const crewOwnerId = await adoptCrewShift(client, newRunId);
 
     await client.query("COMMIT");
-    res.json({ success: true, newRunId, sharedHoursFromRunId: crewOwnerId });
+    res.json({
+      success: true,
+      newRunId,
+      sharedHoursFromRunId: crewOwnerId,
+      samMinutes: samToUse,
+      samSource: samInfo.source,
+      samFromLine: samInfo.lineNo || null,
+      samFromDate: samInfo.runDate || null,
+    });
   } catch (err) {
     await client.query("ROLLBACK");
     // Unique (line, date, style, color, work order) collision -> friendly message.
@@ -5180,6 +5248,56 @@ app.post("/api/duplicate-run/:runId", authenticateToken, async (req, res) => {
     client.release();
   }
 });
+
+// Preview for the copy dialog: which SAM a copy of :runId would get for the
+// given style / work order. Same rules as /api/duplicate-run.
+//   GET /api/duplicate-run/:runId/sam-preview?style=DAMBOD13&workOrderId=12&date=2026-11-30
+app.get("/api/duplicate-run/:runId/sam-preview", authenticateToken, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await setSchema(client);
+    const { runId } = req.params;
+    const srcRes = await client.query(
+      `SELECT line_no, style, sam_minutes FROM line_runs WHERE id = $1`,
+      [runId]
+    );
+    if (srcRes.rowCount === 0) {
+      return res.status(404).json({ success: false, error: "Source run not found" });
+    }
+    const src = srcRes.rows[0];
+    const style =
+      req.query.style && String(req.query.style).trim() !== ""
+        ? String(req.query.style).trim()
+        : src.style;
+    const workOrderId = req.query.workOrderId ? parseInt(req.query.workOrderId, 10) : null;
+
+    const info = await resolveCopySam(client, {
+      srcStyle: src.style,
+      srcSam: src.sam_minutes,
+      style,
+      workOrderId,
+      lineNo: src.line_no,
+      runDate: req.query.date || null,
+    });
+
+    res.json({
+      success: true,
+      style,
+      samMinutes: info.sam,
+      samSource: info.source,
+      samFromLine: info.lineNo || null,
+      samFromDate: info.runDate || null,
+      sourceSam: parseFloat(src.sam_minutes),
+    });
+  } catch (err) {
+    console.error("❌ Error in sam-preview:", err.message);
+    res.status(500).json({ success: false, error: err.message });
+  } finally {
+    client.release();
+  }
+});
+// can be duplicated. Kept in sync with COPY_WINDOW_DAYS in SavedRunsViewer.jsx.
+
 // ----------------------------------------------------------------------
 // 14.5 OPERATOR MANAGEMENT ENDPOINTS (add/delete operators)
 // ----------------------------------------------------------------------
