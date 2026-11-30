@@ -921,6 +921,58 @@ async function initSchema({ pool, setSchema }) {
     await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS return_id BIGINT REFERENCES fabric_supplier_returns(id) ON DELETE SET NULL;");
     await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS returned_to VARCHAR(150);");
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_return_id ON fabric_rolls(return_id);");
+    // Inventory audits (Auditoría): AUD-00001 → containers checked → rolls scanned.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS fabric_audits (
+        id BIGSERIAL PRIMARY KEY,
+        audit_no VARCHAR(20) UNIQUE,
+        status VARCHAR(10) NOT NULL DEFAULT 'open',
+        note TEXT,
+        created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        closed_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        closed_at TIMESTAMPTZ
+      );`);
+    // expected_ids: the rolls the system had in the container when its check began.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS fabric_audit_boxes (
+        id BIGSERIAL PRIMARY KEY,
+        audit_id BIGINT NOT NULL REFERENCES fabric_audits(id) ON DELETE CASCADE,
+        box_id BIGINT REFERENCES fabric_boxes(id) ON DELETE SET NULL,
+        box_code VARCHAR(40) NOT NULL,
+        system_location_code VARCHAR(40),
+        found_location_code VARCHAR(40),
+        spot_ok BOOLEAN,
+        spot_fixed BOOLEAN NOT NULL DEFAULT FALSE,
+        expected_ids BIGINT[] NOT NULL DEFAULT '{}',
+        status VARCHAR(10) NOT NULL DEFAULT 'open',
+        expected INT, found INT, missing INT, extra INT,
+        started_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        closed_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        closed_at TIMESTAMPTZ,
+        UNIQUE (audit_id, box_id)
+      );`);
+    // result: ok (where the system says) | moved (system: another container)
+    //         | not_in_stock (system: returned, in inspection, por llegar…) | unknown
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS fabric_audit_scans (
+        id BIGSERIAL PRIMARY KEY,
+        audit_id BIGINT NOT NULL REFERENCES fabric_audits(id) ON DELETE CASCADE,
+        audit_box_id BIGINT NOT NULL REFERENCES fabric_audit_boxes(id) ON DELETE CASCADE,
+        roll_id BIGINT REFERENCES fabric_rolls(id) ON DELETE SET NULL,
+        roll_no VARCHAR(80),
+        raw TEXT,
+        result VARCHAR(20) NOT NULL,
+        system_box_code VARCHAR(40),
+        system_location_code VARCHAR(40),
+        system_status VARCHAR(20),
+        fixed BOOLEAN NOT NULL DEFAULT FALSE,
+        user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        scanned_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );`);
+    await client.query("CREATE UNIQUE INDEX IF NOT EXISTS uq_fabric_audit_scan_roll ON fabric_audit_scans(audit_box_id, roll_id) WHERE roll_id IS NOT NULL;");
+    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_audit_scans_audit ON fabric_audit_scans(audit_id);");
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_list_origin ON fabric_rolls(list_origin);");
     // Databases created before: widen the status check once (it is not rebuilt on every start).
     const chk = await client.query(
@@ -3308,6 +3360,320 @@ function registerFabricWarehouse(app, deps) {
     if (!head.rows.length) return fail(res, 404, "No existe esa devolución.");
     const rolls = await client.query(`${ROLL_SELECT} WHERE r.return_id = $1 ORDER BY r.roll_no`, [head.rows[0].id]);
     res.json({ success: true, return: head.rows[0], rolls: rolls.rows });
+  }));
+
+  // ======================================================================
+  //  AUDITORÍA — physical count of the inventory, container by container.
+  //   POST /audits                               start AUD-00001
+  //   GET  /audits                               audits with their progress
+  //   GET  /audits/:id                           summary, containers, differences
+  //   POST /audits/:id/box        { raw }        scan a container → start/continue its check
+  //   GET  /audits/:id/boxes/:bid                one container: expected rolls + scans
+  //   POST /audits/:id/boxes/:bid/spot { raw }   the spot where it really is
+  //   POST /audits/:id/boxes/:bid/roll { raw }   a roll found in it
+  //   DELETE /audits/:id/scans/:sid              undo a scan
+  //   POST /audits/:id/boxes/:bid/close { fix }  finish the container; with fix the
+  //        rolls found here that the system had elsewhere are moved here (history:
+  //        «Auditoría AUD-00001: encontrado en F12, el sistema decía F20»)
+  //   POST /audits/:id/close                     close the audit
+  // Missing = rolls expected in a finished container and not found anywhere in
+  // the audit. They are only reported; nothing is written off automatically.
+  // ======================================================================
+  const AUDIT_FIXABLE = ["in_stock", "arrived", "temporary"];
+
+  async function auditHead(client, id) {
+    const n = parseInt(id, 10);
+    const { rows } = await client.query(
+      `SELECT a.*, u.full_name AS user_name FROM fabric_audits a LEFT JOIN users u ON u.id = a.created_by
+        WHERE a.id = $1 OR a.audit_no = $2`, [Number.isFinite(n) ? n : 0, String(id).toUpperCase()]);
+    return rows[0] || null;
+  }
+
+  // One container of an audit: header, expected rolls (snapshot, with today's data) and scans.
+  async function auditBoxState(client, abId) {
+    const h = await client.query(
+      `SELECT ab.*, b.location_id AS current_location_id, l.code AS current_location_code
+         FROM fabric_audit_boxes ab
+         LEFT JOIN fabric_boxes b ON b.id = ab.box_id
+         LEFT JOIN fabric_locations l ON l.id = b.location_id
+        WHERE ab.id = $1`, [abId]);
+    const ab = h.rows[0];
+    if (!ab) return null;
+    const expected = await client.query(`${ROLL_SELECT} WHERE r.id = ANY($1::bigint[]) ORDER BY r.roll_no`, [ab.expected_ids || []]);
+    const scans = await client.query(
+      `SELECT s.*, r.fabric_name, r.color, r.yards, r.po_number, r.supplier
+         FROM fabric_audit_scans s LEFT JOIN fabric_rolls r ON r.id = s.roll_id
+        WHERE s.audit_box_id = $1 ORDER BY s.id DESC`, [abId]);
+    const got = new Set(scans.rows.filter((x) => x.result === "ok").map((x) => String(x.roll_id)));
+    return {
+      box: ab,
+      expected: expected.rows.map((r) => ({ ...r, found: got.has(String(r.id)) })),
+      scans: scans.rows,
+      counts: {
+        expected: expected.rows.length,
+        found: got.size,
+        missing: expected.rows.length - got.size,
+        extra: scans.rows.filter((x) => x.result !== "ok").length,
+      },
+    };
+  }
+
+  app.get(`${BASE}/audits`, authenticateToken, withClient(async (req, res, client) => {
+    const { rows } = await client.query(
+      `SELECT a.*, u.full_name AS user_name,
+              (SELECT COUNT(*)::int FROM fabric_audit_boxes ab WHERE ab.audit_id = a.id) AS boxes,
+              (SELECT COUNT(*)::int FROM fabric_audit_boxes ab WHERE ab.audit_id = a.id AND ab.status = 'closed') AS boxes_done,
+              (SELECT COUNT(*)::int FROM fabric_audit_scans s WHERE s.audit_id = a.id) AS scans,
+              (SELECT COUNT(*)::int FROM fabric_audit_scans s WHERE s.audit_id = a.id AND s.result = 'ok') AS ok,
+              (SELECT COUNT(*)::int FROM fabric_audit_scans s WHERE s.audit_id = a.id AND s.result <> 'ok') AS differences
+         FROM fabric_audits a LEFT JOIN users u ON u.id = a.created_by
+        ORDER BY (a.status = 'open') DESC, a.id DESC LIMIT 100`);
+    const stock = await client.query(
+      `SELECT COUNT(DISTINCT box_id)::int AS boxes, COUNT(*)::int AS rolls FROM fabric_rolls WHERE status = 'in_stock' AND box_id IS NOT NULL`);
+    res.json({ success: true, audits: rows, stock: stock.rows[0] });
+  }));
+
+  app.post(`${BASE}/audits`, authenticateToken, withClient(async (req, res, client) => {
+    const note = str(req.body?.note);
+    await client.query("BEGIN");
+    const a = await client.query(`INSERT INTO fabric_audits (note, created_by) VALUES ($1, $2) RETURNING id`, [note, req.user?.id ?? null]);
+    await client.query(`UPDATE fabric_audits SET audit_no = 'AUD-' || LPAD(id::text, 5, '0') WHERE id = $1`, [a.rows[0].id]);
+    await client.query("COMMIT");
+    res.json({ success: true, audit: await auditHead(client, a.rows[0].id) });
+  }));
+
+  app.get(`${BASE}/audits/:id`, authenticateToken, withClient(async (req, res, client) => {
+    const a = await auditHead(client, req.params.id);
+    if (!a) return fail(res, 404, "No existe esa auditoría.");
+    const boxes = await client.query(
+      `SELECT ab.id, ab.box_id, ab.box_code, ab.system_location_code, ab.found_location_code, ab.spot_ok, ab.spot_fixed,
+              ab.status, ab.started_at, ab.closed_at, COALESCE(array_length(ab.expected_ids, 1), 0) AS expected,
+              (SELECT COUNT(*)::int FROM fabric_audit_scans s WHERE s.audit_box_id = ab.id AND s.result = 'ok') AS found,
+              (SELECT COUNT(*)::int FROM fabric_audit_scans s WHERE s.audit_box_id = ab.id AND s.result <> 'ok') AS extra,
+              u.full_name AS user_name
+         FROM fabric_audit_boxes ab LEFT JOIN users u ON u.id = COALESCE(ab.closed_by, ab.started_by)
+        WHERE ab.audit_id = $1 ORDER BY ab.box_code`, [a.id]);
+    // Differences: every scan that was not where the system said…
+    const diffs = await client.query(
+      `SELECT s.id, s.result, s.roll_id, s.roll_no, s.system_box_code, s.system_location_code, s.system_status, s.fixed, s.scanned_at,
+              ab.box_code AS found_box_code, COALESCE(ab.found_location_code, ab.system_location_code) AS found_location_code,
+              r.po_number, r.supplier, r.fabric_name, r.color, r.lot, r.yards, r.status AS current_status
+         FROM fabric_audit_scans s
+         JOIN fabric_audit_boxes ab ON ab.id = s.audit_box_id
+         LEFT JOIN fabric_rolls r ON r.id = s.roll_id
+        WHERE s.audit_id = $1 AND s.result <> 'ok' ORDER BY s.id`, [a.id]);
+    // …and the rolls expected in a finished container that were not found anywhere.
+    const missing = await client.query(
+      `SELECT r.id AS roll_id, r.roll_no, r.po_number, r.supplier, r.fabric_name, r.color, r.lot, r.yards, r.status AS current_status,
+              ab.box_code AS expected_box_code, ab.system_location_code AS expected_location_code
+         FROM fabric_audit_boxes ab
+         JOIN LATERAL unnest(ab.expected_ids) AS e(id) ON true
+         JOIN fabric_rolls r ON r.id = e.id
+        WHERE ab.audit_id = $1 AND ab.status = 'closed'
+          AND NOT EXISTS (SELECT 1 FROM fabric_audit_scans s WHERE s.audit_id = ab.audit_id AND s.roll_id = r.id)
+        ORDER BY ab.box_code, r.roll_no`, [a.id]);
+    // Containers with rolls in the system that this audit has not checked yet.
+    const pending = await client.query(
+      `SELECT b.id, b.code, l.code AS location_code, COUNT(r.*)::int AS rolls
+         FROM fabric_rolls r JOIN fabric_boxes b ON b.id = r.box_id LEFT JOIN fabric_locations l ON l.id = b.location_id
+        WHERE r.status = 'in_stock'
+          AND NOT EXISTS (SELECT 1 FROM fabric_audit_boxes ab WHERE ab.audit_id = $1 AND ab.box_id = b.id)
+        GROUP BY b.id, b.code, l.code ORDER BY b.code`, [a.id]);
+    const closed = boxes.rows.filter((b) => b.status === "closed");
+    const expected = closed.reduce((s, b) => s + b.expected, 0);
+    const found = closed.reduce((s, b) => s + b.found, 0);
+    res.json({
+      success: true, audit: a, boxes: boxes.rows, differences: diffs.rows, missing: missing.rows, pending: pending.rows,
+      totals: {
+        boxes: boxes.rows.length, boxesDone: closed.length, boxesPending: pending.rows.length,
+        expected, found, missing: missing.rows.length,
+        moved: diffs.rows.filter((d) => d.result === "moved").length,
+        notInStock: diffs.rows.filter((d) => d.result === "not_in_stock").length,
+        unknown: diffs.rows.filter((d) => d.result === "unknown").length,
+        accuracy: expected ? Math.round((found / expected) * 1000) / 10 : null,
+      },
+    });
+  }));
+
+  const openAudit = async (client, id, res) => {
+    const a = await auditHead(client, id);
+    if (!a) { fail(res, 404, "No existe esa auditoría."); return null; }
+    if (a.status !== "open") { fail(res, 409, `La auditoría ${a.audit_no} ya está cerrada.`); return null; }
+    return a;
+  };
+  const auditBoxOf = async (client, a, bid, res) => {
+    const { rows } = await client.query(`SELECT * FROM fabric_audit_boxes WHERE id = $1 AND audit_id = $2`, [parseInt(bid, 10) || 0, a.id]);
+    if (!rows[0]) { fail(res, 404, "Ese contenedor no es de esta auditoría."); return null; }
+    return rows[0];
+  };
+
+  app.post(`${BASE}/audits/:id/box`, authenticateToken, withClient(async (req, res, client) => {
+    const a = await openAudit(client, req.params.id, res); if (!a) return;
+    const raw = String(req.body?.raw ?? "").trim();
+    if (!raw) return fail(res, 400, "Escanee la etiqueta del contenedor.");
+    const hit = await classifyCode(client, raw, "box");
+    if (hit?.kind === "invalid_box") return fail(res, 409, hit.error);
+    if (hit?.kind === "location") {
+      const b = hit.location.box_code;
+      return fail(res, 409, `${hit.location.code} es un lugar.${b ? ` El sistema tiene ahí el contenedor ${b}.` : ""} Escanee primero la etiqueta del contenedor.`);
+    }
+    if (hit?.kind !== "box") return fail(res, 409, "Eso no es un contenedor. Escanee la etiqueta del contenedor (F01…).");
+    const B = hit.box;
+    await client.query("BEGIN");
+    let ab = (await client.query(`SELECT * FROM fabric_audit_boxes WHERE audit_id = $1 AND box_id = $2 FOR UPDATE`, [a.id, B.id])).rows[0];
+    let reopened = false;
+    if (!ab) {
+      const exp = await client.query(`SELECT id FROM fabric_rolls WHERE box_id = $1 AND status = 'in_stock'`, [B.id]);
+      ab = (await client.query(
+        `INSERT INTO fabric_audit_boxes (audit_id, box_id, box_code, system_location_code, expected_ids, started_by)
+         VALUES ($1, $2, $3, $4, $5::bigint[], $6) RETURNING *`,
+        [a.id, B.id, B.code, B.location_code || null, exp.rows.map((r) => r.id), req.user?.id ?? null])).rows[0];
+    } else if (ab.status === "closed") {
+      await client.query(`UPDATE fabric_audit_boxes SET status = 'open', closed_at = NULL WHERE id = $1`, [ab.id]);
+      reopened = true;
+    }
+    await client.query("COMMIT");
+    res.json({ success: true, reopened, ...(await auditBoxState(client, ab.id)) });
+  }));
+
+  app.get(`${BASE}/audits/:id/boxes/:bid`, authenticateToken, withClient(async (req, res, client) => {
+    const a = await auditHead(client, req.params.id);
+    if (!a) return fail(res, 404, "No existe esa auditoría.");
+    const ab = await auditBoxOf(client, a, req.params.bid, res); if (!ab) return;
+    res.json({ success: true, ...(await auditBoxState(client, ab.id)) });
+  }));
+
+  app.post(`${BASE}/audits/:id/boxes/:bid/spot`, authenticateToken, withClient(async (req, res, client) => {
+    const a = await openAudit(client, req.params.id, res); if (!a) return;
+    const ab = await auditBoxOf(client, a, req.params.bid, res); if (!ab) return;
+    const raw = String(req.body?.raw ?? "").trim();
+    const hit = await classifyCode(client, raw, "spot");
+    if (hit?.kind !== "location") return fail(res, 409, "Eso no es un lugar. Escanee la etiqueta del lugar (A01…).");
+    const L = hit.location;
+    const cur = (await client.query(
+      `SELECT l.code FROM fabric_boxes b LEFT JOIN fabric_locations l ON l.id = b.location_id WHERE b.id = $1`, [ab.box_id])).rows[0];
+    const ok = !!cur?.code && cur.code.toUpperCase() === String(L.code).toUpperCase();
+    await client.query(`UPDATE fabric_audit_boxes SET found_location_code = $2, spot_ok = $3 WHERE id = $1`, [ab.id, L.code, ok]);
+    res.json({
+      success: true, spotOk: ok, location: L, systemLocation: cur?.code || null,
+      otherBoxThere: L.box_code && L.box_code.toUpperCase() !== ab.box_code.toUpperCase() ? L.box_code : null,
+      ...(await auditBoxState(client, ab.id)),
+    });
+  }));
+
+  // The container was moved to the right spot with /boxes/place: note it.
+  app.post(`${BASE}/audits/:id/boxes/:bid/spot-fixed`, authenticateToken, withClient(async (req, res, client) => {
+    const a = await openAudit(client, req.params.id, res); if (!a) return;
+    const ab = await auditBoxOf(client, a, req.params.bid, res); if (!ab) return;
+    await client.query(`UPDATE fabric_audit_boxes SET spot_fixed = TRUE WHERE id = $1`, [ab.id]);
+    res.json({ success: true, ...(await auditBoxState(client, ab.id)) });
+  }));
+
+  app.post(`${BASE}/audits/:id/boxes/:bid/roll`, authenticateToken, withClient(async (req, res, client) => {
+    const a = await openAudit(client, req.params.id, res); if (!a) return;
+    const ab = await auditBoxOf(client, a, req.params.bid, res); if (!ab) return;
+    if (ab.status === "closed") return fail(res, 409, `${ab.box_code} ya se terminó. Escanéelo otra vez para reabrirlo.`);
+    const raw = String(req.body?.raw ?? "").trim();
+    if (!raw) return fail(res, 400, "Escanee la etiqueta del rollo.");
+    // Labels: a container or spot label here is a mistake, not a roll.
+    const label = await classifyScan(client, raw, null, true);
+    if (label?.kind === "box") return fail(res, 409, `Eso es el contenedor ${label.box.code}. Para cambiar de contenedor, termine ${ab.box_code} primero.`, { code: "label_box", box: label.box.code });
+    if (label?.kind === "location") return fail(res, 409, `${label.location.code} es un lugar. Escanee la etiqueta del rollo.`);
+    const f = await findScannedRoll(client, raw, `TRUE`);
+    if (f.error) return fail(res, f.status || 400, f.error);
+    const expected = new Set((ab.expected_ids || []).map(String));
+    const rows = f.rows.filter((r) => r.status !== "cancelled");
+    const roll = rows.find((r) => expected.has(String(r.id))) || rows.find((r) => r.status === "in_stock") || rows[0] || null;
+    let result;
+    if (!roll) result = "unknown";
+    else if (expected.has(String(roll.id))) result = "ok";
+    else if (roll.status === "in_stock" && String(roll.box_id) === String(ab.box_id)) {
+      // Put in this container after its check began: it belongs to the expected list.
+      await client.query(`UPDATE fabric_audit_boxes SET expected_ids = array_append(expected_ids, $2::bigint) WHERE id = $1`, [ab.id, roll.id]);
+      result = "ok";
+    }
+    else if (roll.status === "in_stock") result = "moved";
+    else result = "not_in_stock";
+    if (roll) {
+      const dup = await client.query(`SELECT 1 FROM fabric_audit_scans WHERE audit_box_id = $1 AND roll_id = $2`, [ab.id, roll.id]);
+      if (dup.rows.length) return res.json({ success: true, duplicate: true, rollNo: roll.roll_no, ...(await auditBoxState(client, ab.id)) });
+      // Scanned before in ANOTHER container of this audit: it cannot be in two.
+      const elsewhere = await client.query(
+        `SELECT ab.box_code FROM fabric_audit_scans s JOIN fabric_audit_boxes ab ON ab.id = s.audit_box_id
+          WHERE s.audit_id = $1 AND s.roll_id = $2 AND s.audit_box_id <> $3 LIMIT 1`, [a.id, roll.id, ab.id]);
+      if (elsewhere.rows.length) {
+        return fail(res, 409, `${roll.roll_no} ya se escaneó en ${elsewhere.rows[0].box_code} en esta auditoría. Si ahora está aquí, quítelo de ${elsewhere.rows[0].box_code} primero.`);
+      }
+    } else {
+      const dup = await client.query(`SELECT 1 FROM fabric_audit_scans WHERE audit_box_id = $1 AND roll_id IS NULL AND UPPER(roll_no) = UPPER($2)`, [ab.id, f.scan.roll_no]);
+      if (dup.rows.length) return res.json({ success: true, duplicate: true, rollNo: f.scan.roll_no, ...(await auditBoxState(client, ab.id)) });
+    }
+    const ins = await client.query(
+      `INSERT INTO fabric_audit_scans (audit_id, audit_box_id, roll_id, roll_no, raw, result, system_box_code, system_location_code, system_status, user_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+      [a.id, ab.id, roll?.id ?? null, roll?.roll_no || f.scan.roll_no, raw.slice(0, 500), result,
+       roll?.box_code || null, roll?.location_code || null, roll?.status || null, req.user?.id ?? null]);
+    res.json({ success: true, scan: ins.rows[0], roll, ...(await auditBoxState(client, ab.id)) });
+  }));
+
+  app.delete(`${BASE}/audits/:id/scans/:sid`, authenticateToken, withClient(async (req, res, client) => {
+    const a = await openAudit(client, req.params.id, res); if (!a) return;
+    const del = await client.query(
+      `DELETE FROM fabric_audit_scans s USING fabric_audit_boxes ab
+        WHERE s.id = $1 AND s.audit_id = $2 AND ab.id = s.audit_box_id AND ab.status = 'open' AND NOT s.fixed
+        RETURNING s.audit_box_id`, [parseInt(req.params.sid, 10) || 0, a.id]);
+    if (!del.rows.length) return fail(res, 409, "Ese escaneo ya no se puede quitar (el contenedor se terminó o ya se corrigió).");
+    res.json({ success: true, ...(await auditBoxState(client, del.rows[0].audit_box_id)) });
+  }));
+
+  app.post(`${BASE}/audits/:id/boxes/:bid/close`, authenticateToken, withClient(async (req, res, client) => {
+    const a = await openAudit(client, req.params.id, res); if (!a) return;
+    const ab = await auditBoxOf(client, a, req.params.bid, res); if (!ab) return;
+    const fix = req.body?.fix !== false;
+    const userId = req.user?.id ?? null;
+    await client.query("BEGIN");
+    let fixed = 0;
+    if (fix) {
+      const box = (await client.query(
+        `SELECT b.id, b.code, b.location_id, l.container_id FROM fabric_boxes b LEFT JOIN fabric_locations l ON l.id = b.location_id WHERE b.id = $1`,
+        [ab.box_id])).rows[0];
+      const todo = await client.query(
+        `SELECT s.id, s.roll_id, s.result, r.status, r.location_id, b2.code AS box_code
+           FROM fabric_audit_scans s JOIN fabric_rolls r ON r.id = s.roll_id LEFT JOIN fabric_boxes b2 ON b2.id = r.box_id
+          WHERE s.audit_box_id = $1 AND NOT s.fixed AND s.result IN ('moved','not_in_stock')
+            AND r.status = ANY($2::text[]) FOR UPDATE OF r`,
+        [ab.id, AUDIT_FIXABLE]);
+      for (const t of todo.rows) {
+        await client.query(
+          `UPDATE fabric_rolls SET status = 'in_stock', box_id = $2, location_id = $3, container_id = $4,
+                  received_at = COALESCE(received_at, now()), received_by = COALESCE(received_by, $5),
+                  location_set_at = now(), temp_place = NULL, updated_at = now()
+            WHERE id = $1`,
+          [t.roll_id, box.id, box.location_id, box.container_id, userId]);
+        const STATUS_ES = { arrived: "llegó, sin contenedor", temporary: "en el lugar temporal" };
+        const was = t.status === "in_stock" ? `el sistema decía ${t.box_code || "sin contenedor"}` : `el sistema decía «${STATUS_ES[t.status] || t.status}»`;
+        await logMove(client, { rollId: t.roll_id, type: "audit_move", from: t.location_id, to: box.location_id,
+          fromBox: t.box_code || null, toBox: box.code, reference: a.audit_no, reason: `Auditoría ${a.audit_no}: encontrado en ${box.code}, ${was}`, userId });
+        await client.query(`UPDATE fabric_audit_scans SET fixed = TRUE WHERE id = $1`, [t.id]);
+        fixed++;
+      }
+    }
+    const st = await auditBoxState(client, ab.id);
+    await client.query(
+      `UPDATE fabric_audit_boxes SET status = 'closed', closed_at = now(), closed_by = $2, expected = $3, found = $4, missing = $5, extra = $6 WHERE id = $1`,
+      [ab.id, userId, st.counts.expected, st.counts.found, st.counts.missing, st.counts.extra]);
+    await client.query("COMMIT");
+    res.json({ success: true, fixed, ...(await auditBoxState(client, ab.id)) });
+  }));
+
+  app.post(`${BASE}/audits/:id/close`, authenticateToken, withClient(async (req, res, client) => {
+    const a = await openAudit(client, req.params.id, res); if (!a) return;
+    const open = await client.query(`SELECT box_code FROM fabric_audit_boxes WHERE audit_id = $1 AND status = 'open'`, [a.id]);
+    if (open.rows.length && req.body?.force !== true) {
+      return fail(res, 409, `Faltan por terminar: ${open.rows.map((r) => r.box_code).join(", ")}.`, { code: "boxes_open", boxes: open.rows.map((r) => r.box_code) });
+    }
+    await client.query(`UPDATE fabric_audits SET status = 'closed', closed_at = now(), closed_by = $2 WHERE id = $1`, [a.id, req.user?.id ?? null]);
+    res.json({ success: true, audit: await auditHead(client, a.id) });
   }));
 
   // ======================================================================
