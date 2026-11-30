@@ -1156,7 +1156,7 @@ const BACKEND_VERSION = process.env.APP_VERSION || (() => {
 
 // Roles that should see the "nueva versión" bar for this backend deployment. [] = everyone.
 // Set it before a deploy that only affects some roles, and put it back to [] on the next one.
-const UPDATE_ROLES = ["fabric_warehouse"];
+const UPDATE_ROLES = ["engineer"];
 
 // Public on purpose: returns only the version and roles, so every role (including the TVs) can check it
 app.get("/api/version", (req, res) => {
@@ -4925,6 +4925,7 @@ app.post(
 // ----------------------------------------------------------------------
 
 // ✅ Delete a line run and all associated data
+// ✅ Delete a line run and all associated data
 app.delete("/api/run/:runId", authenticateToken, async (req, res) => {
   const client = await pool.connect();
   try {
@@ -4933,10 +4934,14 @@ app.delete("/api/run/:runId", authenticateToken, async (req, res) => {
 
     const { runId } = req.params;
 
-    // Check if run exists
+    // Check if run exists (and whether it is still inside the 14-day lock
+    // window, measured in plant time — older runs can't be deleted).
     const runCheck = await client.query(
-      "SELECT id, line_no, run_date FROM line_runs WHERE id = $1",
-      [runId]
+      `SELECT id, line_no, run_date,
+              run_date >= ((NOW() AT TIME ZONE 'America/Mexico_City')::date - $2::int)
+                AS within_lock_window
+       FROM line_runs WHERE id = $1`,
+      [runId, COPY_WINDOW_DAYS]
     );
 
     if (runCheck.rows.length === 0) {
@@ -4956,6 +4961,15 @@ app.delete("/api/run/:runId", authenticateToken, async (req, res) => {
       return res.status(403).json({
         success: false,
         error: "Access denied. Only engineers, supervisors, or support can delete runs.",
+      });
+    }
+
+    // Lock: runs older than the window can't be deleted.
+    if (!run.within_lock_window) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({
+        success: false,
+        error: `Solo se pueden eliminar corridas de los últimos ${COPY_WINDOW_DAYS} días.`,
       });
     }
 
@@ -4986,6 +5000,10 @@ app.delete("/api/run/:runId", authenticateToken, async (req, res) => {
 // ----------------------------------------------------------------------
 // 14. DUPLICATE RUN ENDPOINT (from server.js)
 // ----------------------------------------------------------------------
+// Copy lock: only runs whose run_date is within the last N days (plant time)
+// can be duplicated. Kept in sync with COPY_WINDOW_DAYS in SavedRunsViewer.jsx.
+const COPY_WINDOW_DAYS = 14;
+
 app.post("/api/duplicate-run/:runId", authenticateToken, async (req, res) => {
   const client = await pool.connect();
   try {
@@ -5000,20 +5018,34 @@ app.post("/api/duplicate-run/:runId", authenticateToken, async (req, res) => {
     const newColor = req.body.newColor;       // optional – color of the chosen order (stored separately)
 
     if (!newDate) {
+      await client.query("ROLLBACK");
       return res.status(400).json({ success: false, error: "newDate is required" });
     }
 
-    // 1. Get source run (includes its style + color)
+    // 1. Get source run (includes its style + color) and whether it is still
+    //    inside the copy window, measured in plant time (America/Mexico_City).
     const sourceRunRes = await client.query(
       `SELECT line_no, style, color, operators_count, working_hours,
-              sam_minutes, efficiency, target_pcs, target_per_hour
+              sam_minutes, efficiency, target_pcs, target_per_hour,
+              run_date >= ((NOW() AT TIME ZONE 'America/Mexico_City')::date - $2::int)
+                AS within_copy_window
        FROM line_runs WHERE id = $1`,
-      [runId]
+      [runId, COPY_WINDOW_DAYS]
     );
     if (sourceRunRes.rowCount === 0) {
+      await client.query("ROLLBACK");
       return res.status(404).json({ success: false, error: "Source run not found" });
     }
     const src = sourceRunRes.rows[0];
+
+    // Copy lock: runs older than the window can't be duplicated.
+    if (!src.within_copy_window) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({
+        success: false,
+        error: `Solo se pueden copiar corridas de los últimos ${COPY_WINDOW_DAYS} días.`,
+      });
+    }
 
     // 2. Insert new line_run.
     //    When an order is chosen, the run takes that order's style and color.
