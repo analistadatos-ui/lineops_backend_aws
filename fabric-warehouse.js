@@ -845,6 +845,23 @@ async function initSchema({ pool, setSchema }) {
     await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS list_file VARCHAR(150);");
     await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS list_loaded_at TIMESTAMPTZ;");
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_list_origin ON fabric_rolls(list_origin);");
+    // Supplier returns: one note (DEV-00012) per return, with the supplier the
+    // rolls go back to; each returned roll points to its note.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS fabric_supplier_returns (
+        id BIGSERIAL PRIMARY KEY,
+        return_no VARCHAR(20) UNIQUE,
+        supplier VARCHAR(150) NOT NULL,
+        reason TEXT,
+        reference VARCHAR(120),
+        rolls INT NOT NULL DEFAULT 0,
+        yards NUMERIC(12,2) NOT NULL DEFAULT 0,
+        created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );`);
+    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS return_id BIGINT REFERENCES fabric_supplier_returns(id) ON DELETE SET NULL;");
+    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS returned_to VARCHAR(150);");
+    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_return_id ON fabric_rolls(return_id);");
     // Databases created before: widen the status check once (it is not rebuilt on every start).
     const chk = await client.query(
       `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
@@ -3559,27 +3576,118 @@ function registerFabricWarehouse(app, deps) {
   // ======================================================================
   //  RETURN TO SUPPLIER
   // ======================================================================
+  //   POST /returns/scan        { raw } → the roll, if it can be returned
+  //   GET  /returns/suppliers   suppliers to return to (from the rolls + past returns)
+  //   POST /rolls/return-to-supplier { ids, reason, reference, supplier? }
+  //        creates the note DEV-00012 and returns its rolls (for the Excel)
+  //   GET  /returns             notes, newest first
+  //   GET  /returns/:id         one note with its rolls (download the Excel again)
+  app.post(`${BASE}/returns/scan`, authenticateToken, withClient(async (req, res, client) => {
+    const raw = String(req.body?.raw ?? "").trim();
+    if (!raw) return fail(res, 400, "Escanee la etiqueta del rollo.");
+    const f = await findScannedRoll(client, raw);
+    if (f.error || !f.rows.length) {
+      const hit = await classifyCode(client, raw, null);
+      if (hit?.kind === "location") return fail(res, 409, `${hit.location.code} es un lugar. Escanee la etiqueta del rollo.`);
+      if (hit?.kind === "box" || hit?.kind === "invalid_box") return fail(res, 409, "Eso es un contenedor. Escanee la etiqueta del rollo.");
+      if (f.error) return fail(res, f.status || 400, f.error);
+      return fail(res, 404, `No existe el rollo ${f.scan.roll_no}.`);
+    }
+    const roll = f.rows.find((r) => r.status === "in_stock") || f.rows.find((r) => r.status === "at_inspection") || f.rows[0];
+    const why = {
+      returned: `${roll.roll_no} ya fue devuelto al proveedor${roll.returned_to ? ` (${roll.returned_to})` : ""}.`,
+      requested: `${roll.roll_no} aún no ha llegado (está en la lista por escanear).`,
+      assigned: `${roll.roll_no} aún no ha llegado (está en la lista por escanear).`,
+      arrived: `${roll.roll_no} llegó pero aún no tiene contenedor. Guárdelo primero.`,
+      temporary: `${roll.roll_no} está en el lugar temporal; asígnele contenedor primero.`,
+      cancelled: `${roll.roll_no} fue cancelado.`,
+    };
+    if (!["in_stock", "at_inspection"].includes(roll.status)) return fail(res, 409, why[roll.status] || `${roll.roll_no} no está en inventario.`);
+    res.json({ success: true, roll });
+  }));
 
-  // Body: { ids, reason, reference }
+  app.get(`${BASE}/returns/suppliers`, authenticateToken, withClient(async (req, res, client) => {
+    const { rows } = await client.query(
+      `SELECT name, SUM(in_stock)::int AS in_stock, MAX(last_return) AS last_return FROM (
+         SELECT TRIM(supplier) AS name, COUNT(*) FILTER (WHERE status IN ('in_stock','at_inspection')) AS in_stock, NULL::timestamptz AS last_return
+           FROM fabric_rolls WHERE NULLIF(TRIM(supplier), '') IS NOT NULL GROUP BY TRIM(supplier)
+         UNION ALL
+         SELECT TRIM(supplier), 0, MAX(created_at) FROM fabric_supplier_returns GROUP BY TRIM(supplier)
+       ) x GROUP BY name ORDER BY SUM(in_stock) DESC, name LIMIT 200`
+    );
+    res.json({ success: true, suppliers: rows });
+  }));
+
   app.post(`${BASE}/rolls/return-to-supplier`, authenticateToken, withClient(async (req, res, client) => {
     const ids = idList(req.body?.ids);
     const reason = str(req.body?.reason);
     if (!ids.length) return fail(res, 400, "Seleccione al menos un rollo.");
     if (!reason) return fail(res, 400, "Escriba el motivo de la devolución.");
     const reference = str(req.body?.reference);
+    let supplier = str(req.body?.supplier);
     await client.query("BEGIN");
+    // Without a supplier chosen (older screens), the rolls' own supplier.
+    if (!supplier) {
+      const s = await client.query(
+        `SELECT COALESCE(NULLIF(TRIM(supplier), ''), NULLIF(TRIM(supplier_code), ''), 'Sin proveedor') AS s, COUNT(*) n
+           FROM fabric_rolls WHERE id = ANY($1::bigint[]) GROUP BY 1 ORDER BY 2 DESC`, [ids]);
+      supplier = s.rows.length === 1 ? s.rows[0].s : s.rows.map((r) => r.s).join(", ").slice(0, 150) || "Sin proveedor";
+    }
+    const head = await client.query(
+      `INSERT INTO fabric_supplier_returns (supplier, reason, reference, created_by) VALUES ($1, $2, $3, $4) RETURNING id`,
+      [supplier.slice(0, 150), reason, reference ? reference.slice(0, 120) : null, req.user?.id ?? null]
+    );
+    const returnId = head.rows[0].id;
+    const no = await client.query(
+      `UPDATE fabric_supplier_returns SET return_no = 'DEV-' || LPAD(id::text, 5, '0') WHERE id = $1 RETURNING return_no`, [returnId]);
+    const returnNo = no.rows[0].return_no;
+    // The rolls keep their container and spot in the record (for the Excel);
+    // they leave the inventory.
     const { rows } = await client.query(
       `UPDATE fabric_rolls
-          SET status = 'returned', out_at = now(), out_reason = $2, out_reference = $3, updated_at = now()
+          SET status = 'returned', out_at = now(), out_reason = $2, out_reference = COALESCE($3, $5),
+              returned_to = $4, return_id = $6, updated_at = now()
         WHERE id = ANY($1::bigint[]) AND status IN ('in_stock','at_inspection')
-        RETURNING id, location_id`,
-      [ids, reason, reference]
+        RETURNING id, location_id, yards`,
+      [ids, reason, reference, supplier.slice(0, 150), returnNo, returnId]
     );
-    for (const r of rows) {
-      await logMove(client, { rollId: r.id, type: "supplier_return", from: r.location_id, reference, reason, userId: req.user?.id });
+    if (!rows.length) {
+      await client.query("ROLLBACK");
+      return fail(res, 409, "Ninguno de los rollos sigue disponible para devolver.");
     }
+    for (const r of rows) {
+      await logMove(client, { rollId: r.id, type: "supplier_return", from: r.location_id, reference: reference || returnNo, reason: `${reason} · a ${supplier}`, userId: req.user?.id });
+    }
+    await client.query(
+      `UPDATE fabric_supplier_returns SET rolls = $2, yards = $3 WHERE id = $1`,
+      [returnId, rows.length, rows.reduce((s, r) => s + (Number(r.yards) || 0), 0)]
+    );
     await client.query("COMMIT");
-    res.json({ success: true, returned: rows.length, skipped: ids.length - rows.length });
+    const out = await client.query(`${ROLL_SELECT} WHERE r.return_id = $1 ORDER BY r.roll_no`, [returnId]);
+    res.json({
+      success: true, returned: rows.length, skipped: ids.length - rows.length,
+      return: { id: returnId, return_no: returnNo, supplier, reason, reference, rolls: rows.length },
+      rolls: out.rows,
+    });
+  }));
+
+  app.get(`${BASE}/returns`, authenticateToken, withClient(async (req, res, client) => {
+    const { rows } = await client.query(
+      `SELECT s.*, u.full_name AS user_name FROM fabric_supplier_returns s
+         LEFT JOIN users u ON u.id = s.created_by
+        ORDER BY s.id DESC LIMIT 300`
+    );
+    res.json({ success: true, returns: rows });
+  }));
+
+  app.get(`${BASE}/returns/:id`, authenticateToken, withClient(async (req, res, client) => {
+    const id = parseInt(req.params.id, 10);
+    const head = await client.query(
+      `SELECT s.*, u.full_name AS user_name FROM fabric_supplier_returns s LEFT JOIN users u ON u.id = s.created_by
+        WHERE s.id = $1 OR s.return_no = $2`, [Number.isFinite(id) ? id : 0, String(req.params.id).toUpperCase()]);
+    if (!head.rows.length) return fail(res, 404, "No existe esa devolución.");
+    const rolls = await client.query(`${ROLL_SELECT} WHERE r.return_id = $1 ORDER BY r.roll_no`, [head.rows[0].id]);
+    res.json({ success: true, return: head.rows[0], rolls: rolls.rows });
   }));
 
   // ======================================================================
