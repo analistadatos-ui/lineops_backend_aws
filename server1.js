@@ -876,6 +876,14 @@ const RESTRICTED_ROLES = {
     { method: "GET",  path: /^\/api\/supervisor\/line-performance$/ },
     { method: "GET",  path: /^\/api\/supervisor\/assignments$/ },
   ],
+   control_internal: [
+    { method: "GET",  path: /^\/api\/me$/ },
+    { method: "POST", path: /^\/api\/refresh-token$/ },
+    { method: "GET",  path: /^\/api\/fabric-warehouse\/control-internal\/(today|history)$/ },
+    { method: "POST", path: /^\/api\/fabric-warehouse\/control-internal\/today\/(start|audit)$/ },
+    { method: "GET",  path: /^\/api\/fabric-warehouse\/audits(\/summary|\/\d+)?$/ },
+    { method: "POST", path: /^\/api\/fabric-warehouse\/audits(\/\d+\/(scan|finish|cancel))?$/ },
+  ],
 };
 
 
@@ -945,7 +953,7 @@ const USER_ROLES = [
   "engineer", "line_leader", "supervisor", "soporte_it", "skyrina", "master",
   "factory_director", "admin", "merchant", "quality_inspector", "quality_head",
   "verificador", "planner", "corte", "supermarcado",
-  "fabric_warehouse", "finished_warehouse",
+  "fabric_warehouse", "finished_warehouse","control_internal",
 ];
 const canManagePrivileged = (req) => Boolean(req.user && ["master", "admin"].includes(req.user.role));
 const denyPrivileged = (req, res, action, extra = {}) => {
