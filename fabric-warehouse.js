@@ -33,6 +33,20 @@
 // not scanned) / extra (scanned, system has it elsewhere) / unknown label.
 // Accuracy = found ÷ (found + missing + extra + unknown).
 //
+// Control interno (role control_internal, page /control-internal): uses the same
+// audit engine. Every audit has a kind:
+//   almacen     → done by the warehouse team (Inventario › Auditoría)
+//   recurrente  → the daily task of control interno: CI_TASK_BOXES containers
+//                 (default 7) picked at random, spread over the divisions, to audit
+//                 within CI_TASK_MINUTES (default 35) from «Iniciar». The list is
+//                 shown only after «Iniciar». After the time is up no more scans
+//                 are accepted; open audits of the task are cancelled and the
+//                 containers not finished count as «no auditado».
+//   espontanea  → any extra audit control interno decides to do.
+// CI_TIMEZONE (default America/Mexico_City) decides when «today» starts.
+// Names: every daily task gets a code AR-00001, AR-00002… (its container audits carry the
+// same code); every spontaneous audit gets its own code AE-00001, AE-00002…
+//
 // Skytex connection (.env):
 //   SKYTEX_API_URL      full URL of the endpoint that returns the rolls JSON
 //   SKYTEX_API_TOKEN    optional, sent as "Authorization: Bearer <token>"
@@ -955,6 +969,60 @@ async function initSchema({ pool, setSchema }) {
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_box ON fabric_inventory_audits(box_id, finished_at);");
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_date ON fabric_inventory_audits(finished_at);");
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audit_items_audit ON fabric_inventory_audit_items(audit_id);");
+
+    // Control interno: kind of audit + the daily task (auditoría recurrente).
+    await client.query("ALTER TABLE fabric_inventory_audits ADD COLUMN IF NOT EXISTS kind VARCHAR(20) NOT NULL DEFAULT 'almacen';");
+    await client.query("ALTER TABLE fabric_inventory_audits ADD COLUMN IF NOT EXISTS ci_task_id BIGINT;");
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS ci_daily_tasks(
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        task_date DATE NOT NULL,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+        minutes INT NOT NULL DEFAULT 35,
+        box_target INT NOT NULL DEFAULT 7,
+        started_at TIMESTAMPTZ,
+        deadline_at TIMESTAMPTZ,
+        finished_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (user_id, task_date)
+      );
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS ci_daily_task_items(
+        id BIGSERIAL PRIMARY KEY,
+        task_id BIGINT NOT NULL REFERENCES ci_daily_tasks(id) ON DELETE CASCADE,
+        position INT NOT NULL,
+        box_id BIGINT REFERENCES fabric_boxes(id) ON DELETE SET NULL,
+        box_code VARCHAR(40),
+        location_code VARCHAR(40),
+        container_code VARCHAR(40),
+        audit_id BIGINT REFERENCES fabric_inventory_audits(id) ON DELETE SET NULL,
+        UNIQUE (task_id, box_id)
+      );
+    `);
+    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_kind ON fabric_inventory_audits(kind, finished_at);");
+    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_ci_task ON fabric_inventory_audits(ci_task_id);");
+    await client.query("CREATE INDEX IF NOT EXISTS idx_ci_task_items_task ON ci_daily_task_items(task_id);");
+
+    // Audit names: AR-00001 (daily recurring task) and AE-00001 (spontaneous audit).
+    await client.query("CREATE SEQUENCE IF NOT EXISTS ci_recurrent_code_seq;");
+    await client.query("CREATE SEQUENCE IF NOT EXISTS ci_spontaneous_code_seq;");
+    await client.query("ALTER TABLE ci_daily_tasks ADD COLUMN IF NOT EXISTS code VARCHAR(20);");
+    await client.query("ALTER TABLE fabric_inventory_audits ADD COLUMN IF NOT EXISTS audit_code VARCHAR(20);");
+    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_code ON fabric_inventory_audits(audit_code);");
+    // Name the rows made before the codes existed, oldest first.
+    for (const r of (await client.query("SELECT id FROM ci_daily_tasks WHERE code IS NULL ORDER BY id")).rows) {
+      await client.query(
+        `UPDATE ci_daily_tasks SET code = 'AR-' || lpad(nextval('ci_recurrent_code_seq')::text, 5, '0') WHERE id = $1`, [r.id]);
+    }
+    await client.query(
+      `UPDATE fabric_inventory_audits a SET audit_code = t.code FROM ci_daily_tasks t
+        WHERE a.ci_task_id = t.id AND a.audit_code IS NULL`);
+    for (const r of (await client.query("SELECT id FROM fabric_inventory_audits WHERE kind = 'espontanea' AND audit_code IS NULL ORDER BY id")).rows) {
+      await client.query(
+        `UPDATE fabric_inventory_audits SET audit_code = 'AE-' || lpad(nextval('ci_spontaneous_code_seq')::text, 5, '0') WHERE id = $1`, [r.id]);
+    }
 
     console.log("✅ fabric-warehouse tables ready in prod_db_schema");
   } finally {
@@ -3328,6 +3396,8 @@ function registerFabricWarehouse(app, deps) {
   //   GET  /audits/:id                              one audit with its rolls
   //   GET  /audits/summary?days=30                  accuracy, coverage, last audit per container
   // The expected rolls are the container's in_stock rolls when the audit starts.
+  // Kind: «almacen» (default), «espontanea» (control interno, via POST /audits) or
+  // «recurrente» (control interno daily task, only via POST /control-internal/today/audit).
 
   const AUDIT_STATUS_TEXT = {
     requested: "en Skytex", assigned: "reservado, sin recibir", arrived: "en recepción, sin guardar",
@@ -3360,34 +3430,35 @@ function registerFabricWarehouse(app, deps) {
       ORDER BY i.scanned_at DESC NULLS LAST, i.roll_no`, [id])).rows
     .map((i) => ({ ...i, system_status_text: i.system_status ? AUDIT_STATUS_TEXT[i.system_status] || i.system_status : null }));
 
-  // Start the audit of a container (or resume the one already open there).
-  app.post(`${BASE}/audits`, authenticateToken, withClient(async (req, res, client) => {
-    let B = null;
-    const boxId = parseInt(req.body?.boxId, 10);
-    if (boxId) B = await boxInfo(client, boxId);
-    else {
-      const raw = String(req.body?.raw ?? "");
-      if (!cleanScan(raw)) return fail(res, 400, "Escanee la etiqueta del contenedor.");
-      const hit = await classifyScan(client, raw, "box", false);
-      if (hit?.kind === "invalid_box") return fail(res, 409, hit.error);
-      if (hit?.kind === "location") B = hit.location.box_id ? await boxInfo(client, hit.location.box_id) : null;
-      else if (hit?.kind === "box") B = hit.box;
-      if (!B && hit?.kind === "location") return fail(res, 409, `${hit.location.code} no tiene contenedor. Escanee un contenedor.`);
-      if (!B) return fail(res, 404, "Eso no es un contenedor. Escanee la etiqueta del contenedor (F01).");
-    }
-    if (!B) return fail(res, 404, "Contenedor no encontrado.");
+  // Roles that run control interno audits (espontánea) and see its reports.
+  const CI_ROLES = ["control_internal", "master", "admin"];
+  const isCI = (req) => req.user?.role === "control_internal";
 
-    const open = await client.query(`SELECT id FROM fabric_inventory_audits WHERE box_id = $1 AND status = 'open' ORDER BY id DESC LIMIT 1`, [B.id]);
+  // Create (or resume) the audit of container B. Resumes only an open audit of the
+  // same kind (and, for control interno, of the same user / task), so a warehouse
+  // count and a control interno count of the same container never mix.
+  async function startAudit(client, B, { userId = null, kind = "almacen", taskId = null } = {}) {
+    const open = await client.query(
+      `SELECT id FROM fabric_inventory_audits
+        WHERE box_id = $1 AND status = 'open' AND kind = $2
+          AND ($2 = 'almacen' OR started_by = $3)
+          AND ($4::bigint IS NULL OR ci_task_id = $4::bigint)
+        ORDER BY id DESC LIMIT 1`,
+      [B.id, kind, userId, taskId]
+    );
     if (open.rows[0]) {
       const id = open.rows[0].id;
-      return res.json({ success: true, resumed: true, audit: await auditRow(client, id), counts: await auditCounts(client, id) });
+      return { resumed: true, audit: await auditRow(client, id), counts: await auditCounts(client, id) };
     }
 
     await client.query("BEGIN");
     const a = await client.query(
-      `INSERT INTO fabric_inventory_audits(box_id, box_code, location_id, location_code, container_code, started_by)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-      [B.id, B.code, B.location_id, B.location_code, B.container_code, req.user?.id || null]
+      `INSERT INTO fabric_inventory_audits(box_id, box_code, location_id, location_code, container_code, started_by, kind, ci_task_id, audit_code)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::varchar,$8,
+               CASE WHEN $7::varchar = 'espontanea' THEN 'AE-' || lpad(nextval('ci_spontaneous_code_seq')::text, 5, '0')
+                    WHEN $8::bigint IS NOT NULL THEN (SELECT code FROM ci_daily_tasks WHERE id = $8::bigint) END)
+       RETURNING id`,
+      [B.id, B.code, B.location_id, B.location_code, B.container_code, userId, kind, taskId]
     );
     const id = a.rows[0].id;
     // Snapshot: what the system says is in the container right now.
@@ -3403,8 +3474,55 @@ function registerFabricWarehouse(app, deps) {
       `UPDATE fabric_inventory_audits SET expected = $2,
               yards_expected = (SELECT COALESCE(SUM(yards),0) FROM fabric_inventory_audit_items WHERE audit_id = $1 AND expected)
         WHERE id = $1`, [id, c.expected]);
+    if (taskId) {
+      await client.query(`UPDATE ci_daily_task_items SET audit_id = $3 WHERE task_id = $1 AND box_id = $2`, [taskId, B.id, id]);
+    }
     await client.query("COMMIT");
-    res.json({ success: true, resumed: false, audit: await auditRow(client, id), counts: c });
+    return { resumed: false, audit: await auditRow(client, id), counts: c };
+  }
+
+  // A recurrente audit cannot be scanned or finished once its task time is over.
+  async function ciTimeOver(client, A) {
+    if (A.kind !== "recurrente" || !A.ci_task_id) return null;
+    const t = (await client.query(`SELECT deadline_at IS NOT NULL AND now() > deadline_at AS late, minutes FROM ci_daily_tasks WHERE id = $1`, [A.ci_task_id])).rows[0];
+    return t?.late ? `Se terminó el tiempo de la auditoría recurrente (${t.minutes} min). ${A.box_code} queda como no auditado.` : null;
+  }
+
+  // Start the audit of a container (or resume the one already open there).
+  // Control interno: always «espontanea» here (the daily task uses /control-internal/today/audit).
+  app.post(`${BASE}/audits`, authenticateToken, withClient(async (req, res, client) => {
+    const kind = isCI(req) || (req.body?.kind === "espontanea" && CI_ROLES.includes(req.user?.role)) ? "espontanea" : "almacen";
+    let B = null;
+    let firstRoll = null;   // espontánea: a roll scanned first opens its container
+    const boxId = parseInt(req.body?.boxId, 10);
+    if (boxId) B = await boxInfo(client, boxId);
+    else {
+      const raw = String(req.body?.raw ?? "");
+      if (!cleanScan(raw)) return fail(res, 400, "Escanee la etiqueta del contenedor.");
+      let hit = await classifyScan(client, raw, "box", false);
+      // Control interno: a roll label that looks like a container code is still a roll.
+      if (hit?.kind === "invalid_box" && kind === "espontanea") {
+        const f = await findScannedRoll(client, raw);
+        if (!f.error && f.rows.length) hit = null;
+      }
+      if (hit?.kind === "invalid_box") return fail(res, 409, hit.error);
+      if (hit?.kind === "location") B = hit.location.box_id ? await boxInfo(client, hit.location.box_id) : null;
+      else if (hit?.kind === "box") B = hit.box;
+      if (!B && hit?.kind === "location") return fail(res, 409, `${hit.location.code} no tiene contenedor. Escanee un contenedor.`);
+      // Control interno can start with a roll: the audit opens on the container the system
+      // has for that roll, and the roll counts as the first scan (the client sends it again).
+      if (!B && !hit && kind === "espontanea") {
+        const f = await findScannedRoll(client, raw);
+        const r = !f.error ? f.rows.find((x) => x.box_id) : null;
+        if (r) { B = await boxInfo(client, r.box_id); firstRoll = raw; }
+        else if (!f.error && f.rows.length) return fail(res, 409, `El rollo ${f.rows[0].roll_no} no está en ningún contenedor. Escanee el contenedor a auditar.`);
+      }
+      if (!B) return fail(res, 404, "Eso no es un contenedor ni un rollo en un contenedor. Escanee la etiqueta del contenedor (F01) o un rollo.");
+    }
+    if (!B) return fail(res, 404, "Contenedor no encontrado.");
+
+    const r = await startAudit(client, B, { userId: req.user?.id || null, kind });
+    res.json({ success: true, ...r, firstRoll });
   }));
 
   // One roll scanned during the audit.
@@ -3413,6 +3531,8 @@ function registerFabricWarehouse(app, deps) {
     const A = await auditRow(client, id);
     if (!A) return fail(res, 404, "Auditoría no encontrada.");
     if (A.status !== "open") return fail(res, 409, "Esta auditoría ya está cerrada.");
+    const late = await ciTimeOver(client, A);
+    if (late) return fail(res, 409, late, { code: "time_over" });
     const raw = String(req.body?.raw ?? "");
     if (!cleanScan(raw)) return fail(res, 400, "No se pudo leer el código.");
 
@@ -3462,6 +3582,8 @@ function registerFabricWarehouse(app, deps) {
     const A = await auditRow(client, id);
     if (!A) return fail(res, 404, "Auditoría no encontrada.");
     if (A.status !== "open") return fail(res, 409, "Esta auditoría ya está cerrada.");
+    const late = await ciTimeOver(client, A);
+    if (late) return fail(res, 409, late, { code: "time_over" });
     const c = await auditCounts(client, id);
     const total = c.found + c.pending + c.extra + c.unknown;
     const accuracy = total ? Math.round((c.found / total) * 10000) / 100 : 100;
@@ -3486,6 +3608,8 @@ function registerFabricWarehouse(app, deps) {
   // Fix: move the extra rolls that the system has in stock in another container
   // into the audited one (where they physically are).
   app.post(`${BASE}/audits/:id/fix-extras`, authenticateToken, withClient(async (req, res, client) => {
+    // Control interno only reports; the warehouse team corrects the inventory.
+    if (isCI(req)) return fail(res, 403, "Control interno no mueve rollos. El almacén corrige el inventario.");
     const id = auditId(req);
     const A = await auditRow(client, id);
     if (!A) return fail(res, 404, "Auditoría no encontrada.");
@@ -3551,6 +3675,9 @@ function registerFabricWarehouse(app, deps) {
     const st = ["open", "closed", "cancelled"].includes(req.query.status) ? req.query.status : null;
     if (st) { params.push(st); where.push(`a.status = $${params.length}`); }
     else where.push(`a.status <> 'cancelled'`);
+    // kind=almacen|recurrente|espontanea ; mine=1 → only the audits this user started
+    if (["almacen", "recurrente", "espontanea"].includes(req.query.kind)) { params.push(req.query.kind); where.push(`a.kind = $${params.length}`); }
+    if (req.query.mine === "1" && req.user?.id) { params.push(req.user.id); where.push(`a.started_by = $${params.length}`); }
     const { rows } = await client.query(
       `SELECT a.*, us.full_name AS started_by_name, uf.full_name AS finished_by_name,
               (SELECT COUNT(*)::int FROM fabric_inventory_audit_items i WHERE i.audit_id = a.id AND i.result = 'found') AS found_now,
@@ -3571,6 +3698,258 @@ function registerFabricWarehouse(app, deps) {
     // While open the expected list is not returned (blind count): only what was scanned.
     const items = await auditItems(client, id, A.status === "open");
     res.json({ success: true, audit: A, counts: await auditCounts(client, id), items });
+  }));
+
+  // ======================================================================
+  //  CONTROL INTERNO — daily recurring audit (auditoría recurrente)
+  // ======================================================================
+  //   GET  /control-internal/today            today's task (created on first call, with
+  //                                           its random containers; the list is hidden
+  //                                           until «Iniciar»)
+  //   POST /control-internal/today/start      start the timer (CI_TASK_MINUTES)
+  //   POST /control-internal/today/audit      { boxId } start / resume the audit of one
+  //                                           container of today's task
+  //   GET  /control-internal/history?days=30  past tasks + totals (control interno: own;
+  //                                           master / admin: everyone)
+  // Task status: pending → in_progress → completed (all containers audited in time)
+  //                                    → expired   (time over; open audits cancelled)
+
+  const CI_MINUTES = Math.max(5, Math.min(240, parseInt(process.env.CI_TASK_MINUTES, 10) || 35));
+  const CI_BOXES = Math.max(1, Math.min(50, parseInt(process.env.CI_TASK_BOXES, 10) || 7));
+  const CI_TZ = String(process.env.CI_TIMEZONE || "America/Mexico_City");
+
+  const ciToday = async (client) =>
+    (await client.query(`SELECT to_char((now() AT TIME ZONE $1)::date, 'YYYY-MM-DD') AS d`, [CI_TZ])).rows[0].d;
+
+  // Random containers for a new task: placed and active, with rolls first,
+  // spread over the divisions (one per division before a second one anywhere).
+  async function ciPickBoxes(client, n) {
+    return (await client.query(
+      `SELECT x.id, x.code, x.location_code, x.container_code
+         FROM (
+           SELECT b.id, b.code, l.code AS location_code, c.code AS container_code,
+                  EXISTS (SELECT 1 FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS has_rolls,
+                  row_number() OVER (PARTITION BY l.container_id ORDER BY random()) AS rn
+             FROM fabric_boxes b
+             JOIN fabric_locations l ON l.id = b.location_id
+             LEFT JOIN fabric_containers c ON c.id = l.container_id
+            WHERE b.is_active
+         ) x
+        ORDER BY x.has_rolls DESC, x.rn, random()
+        LIMIT $1`, [n])).rows;
+  }
+
+  // Close the task when it is done or its time is over.
+  async function ciRefresh(client, taskId) {
+    const t = (await client.query(
+      `SELECT t.*, (t.deadline_at IS NOT NULL AND now() > t.deadline_at) AS late,
+              (SELECT COUNT(*)::int FROM ci_daily_task_items i WHERE i.task_id = t.id) AS total,
+              (SELECT COUNT(*)::int FROM ci_daily_task_items i JOIN fabric_inventory_audits a ON a.id = i.audit_id
+                WHERE i.task_id = t.id AND a.status = 'closed') AS done,
+              (SELECT MAX(a.finished_at) FROM ci_daily_task_items i JOIN fabric_inventory_audits a ON a.id = i.audit_id
+                WHERE i.task_id = t.id AND a.status = 'closed') AS last_done
+         FROM ci_daily_tasks t WHERE t.id = $1`, [taskId])).rows[0];
+    if (!t || t.status !== "in_progress") return;
+    if (t.total > 0 && t.done >= t.total) {
+      await client.query(`UPDATE ci_daily_tasks SET status = 'completed', finished_at = $2 WHERE id = $1`, [taskId, t.last_done]);
+    } else if (t.late) {
+      await client.query(
+        `UPDATE fabric_inventory_audits SET status = 'cancelled', finished_at = now(),
+                note = COALESCE(note || ' · ', '') || 'Tiempo agotado (auditoría recurrente)'
+          WHERE ci_task_id = $1 AND status = 'open'`, [taskId]);
+      await client.query(`UPDATE ci_daily_tasks SET status = 'expired', finished_at = deadline_at WHERE id = $1`, [taskId]);
+    }
+  }
+
+  // The task as the screen needs it. The containers are shown only after «Iniciar».
+  async function ciTaskPayload(client, taskId) {
+    await ciRefresh(client, taskId);
+    const t = (await client.query(
+      `SELECT t.*, u.full_name AS user_name, u.username,
+              GREATEST(0, EXTRACT(EPOCH FROM (t.deadline_at - now())))::int AS seconds_left
+         FROM ci_daily_tasks t LEFT JOIN users u ON u.id = t.user_id WHERE t.id = $1`, [taskId])).rows[0];
+    if (!t) return null;
+    const items = (await client.query(
+      `SELECT i.id, i.position, i.box_id, i.box_code, i.location_code, i.container_code, i.audit_id,
+              a.status AS audit_status, a.accuracy, a.expected, a.found, a.missing, a.extra, a.unknown, a.finished_at,
+              (SELECT COUNT(*)::int FROM fabric_inventory_audit_items ai WHERE ai.audit_id = a.id AND ai.scanned_at IS NOT NULL) AS scanned
+         FROM ci_daily_task_items i
+         LEFT JOIN fabric_inventory_audits a ON a.id = i.audit_id
+        WHERE i.task_id = $1 ORDER BY i.position`, [taskId])).rows
+      .map((i) => ({
+        ...i,
+        state: i.audit_status === "closed" ? "done"
+          : i.audit_status === "open" ? "in_progress"
+          : t.status === "expired" ? "missed" : "pending",
+      }));
+    const done = items.filter((i) => i.state === "done");
+    const acc = (() => {
+      const f = done.reduce((s, i) => s + (i.found || 0), 0);
+      const d = done.reduce((s, i) => s + (i.found || 0) + (i.missing || 0) + (i.extra || 0) + (i.unknown || 0), 0);
+      return d ? Math.round((f / d) * 1000) / 10 : null;
+    })();
+    const reveal = t.status !== "pending";
+    return {
+      task: { ...t, total: items.length, done: done.length, accuracy: acc },
+      items: reveal ? items : [],
+    };
+  }
+
+  const ciOnly = (req, res) => {
+    if (!isCI(req)) { fail(res, 403, "Solo el usuario de control interno tiene tarea diaria."); return false; }
+    return true;
+  };
+
+  app.get(`${BASE}/control-internal/today`, authenticateToken, withClient(async (req, res, client) => {
+    if (!ciOnly(req, res)) return;
+    const day = await ciToday(client);
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO ci_daily_tasks(user_id, task_date, minutes, box_target) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, task_date) DO NOTHING`, [req.user.id, day, CI_MINUTES, CI_BOXES]);
+    await client.query(
+      `UPDATE ci_daily_tasks SET code = 'AR-' || lpad(nextval('ci_recurrent_code_seq')::text, 5, '0')
+        WHERE user_id = $1 AND task_date = $2 AND code IS NULL`, [req.user.id, day]);
+    const t = (await client.query(`SELECT * FROM ci_daily_tasks WHERE user_id = $1 AND task_date = $2 FOR UPDATE`, [req.user.id, day])).rows[0];
+    const has = (await client.query(`SELECT COUNT(*)::int AS n FROM ci_daily_task_items WHERE task_id = $1`, [t.id])).rows[0].n;
+    if (!has && t.status === "pending") {
+      const boxes = await ciPickBoxes(client, t.box_target);
+      let pos = 0;
+      for (const b of boxes) {
+        pos += 1;
+        await client.query(
+          `INSERT INTO ci_daily_task_items(task_id, position, box_id, box_code, location_code, container_code)
+           VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (task_id, box_id) DO NOTHING`,
+          [t.id, pos, b.id, b.code, b.location_code, b.container_code]);
+      }
+    }
+    await client.query("COMMIT");
+    res.json({ success: true, date: day, ...(await ciTaskPayload(client, t.id)) });
+  }));
+
+  app.post(`${BASE}/control-internal/today/start`, authenticateToken, withClient(async (req, res, client) => {
+    if (!ciOnly(req, res)) return;
+    const day = await ciToday(client);
+    const t = (await client.query(`SELECT * FROM ci_daily_tasks WHERE user_id = $1 AND task_date = $2`, [req.user.id, day])).rows[0];
+    if (!t) return fail(res, 404, "Abra primero el tablero para generar la tarea de hoy.");
+    const n = (await client.query(`SELECT COUNT(*)::int AS n FROM ci_daily_task_items WHERE task_id = $1`, [t.id])).rows[0].n;
+    if (!n) return fail(res, 409, "No hay contenedores colocados en el almacén para auditar hoy.");
+    if (t.status === "pending") {
+      await client.query(
+        `UPDATE ci_daily_tasks SET status = 'in_progress', started_at = now(),
+                deadline_at = now() + (minutes || ' minutes')::interval
+          WHERE id = $1 AND status = 'pending'`, [t.id]);
+    }
+    res.json({ success: true, date: day, ...(await ciTaskPayload(client, t.id)) });
+  }));
+
+  app.post(`${BASE}/control-internal/today/audit`, authenticateToken, withClient(async (req, res, client) => {
+    if (!ciOnly(req, res)) return;
+    const day = await ciToday(client);
+    const t = (await client.query(`SELECT * FROM ci_daily_tasks WHERE user_id = $1 AND task_date = $2`, [req.user.id, day])).rows[0];
+    if (!t) return fail(res, 404, "No hay tarea para hoy.");
+    await ciRefresh(client, t.id);
+    const st = (await client.query(`SELECT status FROM ci_daily_tasks WHERE id = $1`, [t.id])).rows[0].status;
+    if (st === "pending") return fail(res, 409, "Inicie la tarea de hoy para ver y auditar los contenedores.");
+    if (st === "expired") return fail(res, 409, `Se terminó el tiempo de la tarea de hoy (${t.minutes} min).`, { code: "time_over" });
+    if (st === "completed") return fail(res, 409, "La tarea de hoy ya está completa.");
+
+    // { boxId } from the list, or { raw }: a scanned container, spot or roll.
+    let boxId = parseInt(req.body?.boxId, 10);
+    let firstRoll = null;
+    if (!boxId) {
+      const raw = String(req.body?.raw ?? "");
+      if (!cleanScan(raw)) return fail(res, 400, "Escanee un contenedor de la auditoría o un rollo.");
+      let hit = await classifyScan(client, raw, "box", false);
+      if (hit?.kind === "invalid_box") {
+        const f = await findScannedRoll(client, raw);
+        if (!f.error && f.rows.length) hit = null; else return fail(res, 409, hit.error);
+      }
+      if (hit?.kind === "box") boxId = hit.box.id;
+      else if (hit?.kind === "location") boxId = hit.location.box_id;
+      else {
+        const f = await findScannedRoll(client, raw);
+        const r = !f.error ? f.rows.find((x) => x.box_id) : null;
+        if (r) { boxId = r.box_id; firstRoll = raw; }
+      }
+      if (!boxId) return fail(res, 404, "No se reconoce. Escanee un contenedor de la auditoría de hoy o un rollo que esté en él.");
+    }
+    const item = (await client.query(`SELECT * FROM ci_daily_task_items WHERE task_id = $1 AND box_id = $2`, [t.id, boxId])).rows[0];
+    if (!item) {
+      const list = (await client.query(`SELECT box_code FROM ci_daily_task_items WHERE task_id = $1 ORDER BY position`, [t.id])).rows.map((x) => x.box_code);
+      const code = (await boxInfo(client, boxId))?.code || "Ese contenedor";
+      return fail(res, 409, `${code} no está en la auditoría ${t.code || "de hoy"}. Contenedores: ${list.join(", ")}.`);
+    }
+    const B = await boxInfo(client, boxId);
+    if (!B) return fail(res, 404, "Contenedor no encontrado.");
+    const done = item.audit_id
+      ? (await client.query(`SELECT status FROM fabric_inventory_audits WHERE id = $1`, [item.audit_id])).rows[0]?.status === "closed"
+      : false;
+    if (done) return fail(res, 409, `${B.code} ya está auditado hoy.`);
+    const r = await startAudit(client, B, { userId: req.user.id, kind: "recurrente", taskId: t.id });
+    res.json({ success: true, ...r, firstRoll });
+  }));
+
+  app.get(`${BASE}/control-internal/history`, authenticateToken, withClient(async (req, res, client) => {
+    if (!CI_ROLES.includes(req.user?.role)) return fail(res, 403, "Sin acceso a control interno.");
+    const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
+    const own = isCI(req);
+    // Close any task left in progress whose time is over (nobody opened the screen since).
+    const stale = (await client.query(
+      `SELECT id FROM ci_daily_tasks WHERE status = 'in_progress' AND deadline_at < now() ${own ? "AND user_id = $1" : ""}`,
+      own ? [req.user.id] : [])).rows;
+    for (const s of stale) await ciRefresh(client, s.id);
+
+    const tParams = [String(days), CI_TZ];
+    if (own) tParams.push(req.user.id);
+    const params = [String(days)];
+    if (own) params.push(req.user.id);
+    const tasks = (await client.query(
+      `SELECT t.id, t.code, to_char(t.task_date, 'YYYY-MM-DD') AS task_date, t.status, t.minutes, t.box_target,
+              t.started_at, t.deadline_at, t.finished_at, u.full_name AS user_name, u.username,
+              COUNT(i.id)::int AS total,
+              COUNT(a.id) FILTER (WHERE a.status = 'closed')::int AS done,
+              COALESCE(SUM(a.found) FILTER (WHERE a.status = 'closed'), 0)::int AS found,
+              COALESCE(SUM(a.found + a.missing + a.extra + a.unknown) FILTER (WHERE a.status = 'closed'), 0)::int AS counted,
+              COALESCE(SUM(a.missing) FILTER (WHERE a.status = 'closed'), 0)::int AS missing,
+              COALESCE(SUM(a.extra + a.unknown) FILTER (WHERE a.status = 'closed'), 0)::int AS extra,
+              COALESCE(json_agg(json_build_object(
+                'box_code', i.box_code, 'location_code', i.location_code, 'container_code', i.container_code,
+                'audit_id', a.id, 'audit_status', a.status, 'accuracy', a.accuracy) ORDER BY i.position)
+                FILTER (WHERE i.id IS NOT NULL), '[]') AS items
+         FROM ci_daily_tasks t
+         LEFT JOIN users u ON u.id = t.user_id
+         LEFT JOIN ci_daily_task_items i ON i.task_id = t.id
+         LEFT JOIN fabric_inventory_audits a ON a.id = i.audit_id
+        WHERE t.task_date >= (now() AT TIME ZONE $2)::date - ($1 || ' days')::interval
+          ${own ? "AND t.user_id = $3" : ""}
+        GROUP BY t.id, u.full_name, u.username
+        ORDER BY t.task_date DESC, t.id DESC`, tParams)).rows
+      .map((t) => ({ ...t, accuracy: t.counted ? Math.round((t.found / t.counted) * 1000) / 10 : null }));
+
+    const spont = (await client.query(
+      `SELECT COUNT(*)::int AS audits, COALESCE(SUM(found),0)::int AS found,
+              COALESCE(SUM(found + missing + extra + unknown),0)::int AS counted
+         FROM fabric_inventory_audits
+        WHERE kind = 'espontanea' AND status = 'closed' AND finished_at >= now() - ($1 || ' days')::interval
+          ${own ? "AND started_by = $2" : ""}`, params)).rows[0];
+
+    const closed = tasks.filter((t) => t.status === "completed" || t.status === "expired");
+    const boxesPlanned = closed.reduce((s, t) => s + t.total, 0);
+    const boxesDone = closed.reduce((s, t) => s + t.done, 0);
+    const found = tasks.reduce((s, t) => s + t.found, 0);
+    const counted = tasks.reduce((s, t) => s + t.counted, 0);
+    res.json({
+      success: true, days, minutes: CI_MINUTES, boxes: CI_BOXES, tasks,
+      totals: {
+        tasks: tasks.length,
+        completed: tasks.filter((t) => t.status === "completed").length,
+        expired: tasks.filter((t) => t.status === "expired").length,
+        compliance: boxesPlanned ? Math.round((boxesDone / boxesPlanned) * 1000) / 10 : null,
+        accuracy: counted ? Math.round((found / counted) * 1000) / 10 : null,
+        spontaneous: { ...spont, accuracy: spont.counted ? Math.round((spont.found / spont.counted) * 1000) / 10 : null },
+      },
+    });
   }));
 
   // ======================================================================
