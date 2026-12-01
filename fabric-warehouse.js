@@ -1,3844 +1,1667 @@
-// fabric-warehouse.js
-// ---------------------------------------------------------------------------
-// Almacén de Tela (Fabric warehouse) module.
+// components/FabricWH/fabricShared.jsx
+// Design system + helpers for the Almacén de Tela screens.
 //
-// Same shape as finished-warehouse.js:
-//   const registerFabricWarehouse = require("./fabric-warehouse");
-//   registerFabricWarehouse(app, { authenticateToken, pool, setSchema });
-//   await registerFabricWarehouse.initSchema({ pool, setSchema });   // in runMigrations
-//
-// Roll life cycle (fabric_rolls.status):
-//   requested     → pulled from Skytex and requested by Skyrina
-//   assigned      → container chosen (F01, parked on spot A01), waiting for the truck
-//   arrived       → Recepción step 1: scanned at the dock, not in a container yet
-//   temporary     → Recepción step 3: no container had room; parked in a temporary
-//                   place with a written reason, until it is put in a container
-//   in_stock      → stored in its container (Recepción step 2, or the old one-step scan)
-//   at_inspection → sent to the fabric inspection team
-//   returned      → returned to the supplier
-//   cancelled     → request cancelled before arrival
-//
-// Every change writes one row in fabric_roll_movements; the inbound and outbound
-// reports are read from there.
-//
-// Return from inspection (Inspección › Recibir, PDA):
-//   scan the roll → type its balance (yardas / metros) and the result →
-//   scan the container and the spot → save. The roll goes back to in_stock with
-//   the measured balance; the values before are kept in fabric_rolls.orig_yards /
-//   orig_meters and every return is logged in fabric_inspection_returns.
-//
-// Inventory audit (Inventario › Auditoría, PDA): scan a container, then every
-// roll physically in it (blind count: the expected list is not shown). On
-// «Terminar» the scan is compared with the system: found / missing (expected,
-// not scanned) / extra (scanned, system has it elsewhere) / unknown label.
-// Accuracy = found ÷ (found + missing + extra + unknown).
-//
-// Skytex connection (.env):
-//   SKYTEX_API_URL      full URL of the endpoint that returns the rolls JSON
-//   SKYTEX_API_TOKEN    optional, sent as "Authorization: Bearer <token>"
-//   SKYTEX_API_KEY      optional, sent in the header SKYTEX_API_KEY_HEADER (default x-api-key)
-//   SKYTEX_PO_PARAM     optional, query param Skytex uses for the PO (default "po")
-//
-// Push from Skytex (they call us on every transfer to Skyrina):
-//   POST https://d23mudpmb3ck8v.cloudfront.net/api/fabric-warehouse/skytex/transfers
-//   (CloudFront → API Gateway → Lambda: max ~5 MB per request — Lambda limit)
-//   FABRIC_SKYTEX_WEBHOOK_KEY   the key Skytex sends as "X-Api-Key: <key>"
-//                               (or "Authorization: Bearer <key>"). Without it
-//                               the endpoint answers 503 (not configured).
-//   FABRIC_ORIGIN_VERIFY        optional: secret that CloudFront adds as the
-//                               custom origin header "X-Origin-Verify". When set,
-//                               calls that skip CloudFront (straight to the
-//                               API Gateway URL) are rejected with 403.
-//   FABRIC_SKYTEX_ALLOWED_IPS   optional: comma-separated IPs Skytex calls from.
-//                               Read from "CloudFront-Viewer-Address", which
-//                               CloudFront sets itself (the caller cannot fake it);
-//                               the distribution must forward that header to the
-//                               origin. Other IPs get 403.
-//   FABRIC_SKYTEX_SIGNING_SECRET  optional: shared secret for signed pushes. Skytex sends
-//                               X-Skytex-Timestamp: <unix seconds>
-//                               X-Skytex-Signature: sha256=<hex HMAC-SHA256(secret,
-//                                                   "<timestamp>.<raw body>")>
-//                               Requests older than 5 minutes are rejected (replay).
-//                               server.js must keep the raw body (req.rawBody).
-//   FABRIC_SKYTEX_REQUIRE_SIGNATURE  "true" = unsigned pushes are rejected and the
-//                               API key alone is no longer accepted. Leave unset
-//                               while Skytex migrates (then a signature, if sent,
-//                               must be valid, otherwise the API key is checked).
-//   FABRIC_AGING_DAYS   optional, days in stock before a roll is flagged (default 30)
-// Until the API is live, the screen also accepts the test JSON pasted or uploaded
-// (POST /api/fabric-warehouse/skytex/preview) and runs it through the same mapper.
-// ---------------------------------------------------------------------------
-
-const crypto = require("crypto");
-const AGING_DAYS = Number(process.env.FABRIC_AGING_DAYS) || 30;
-
-// The fixed set of containers that exist in the yard: F01…F80.
-// .env: FABRIC_BOX_PREFIX (default "F"), FABRIC_BOX_COUNT (default 80).
-// They are created on startup; no other container code can be placed or hold rolls.
-const BOX_PREFIX = String(process.env.FABRIC_BOX_PREFIX || "F").trim().toUpperCase() || "F";
-const BOX_COUNT = Math.max(1, Math.min(999, parseInt(process.env.FABRIC_BOX_COUNT, 10) || 80));
-const BOX_CODES = Array.from({ length: BOX_COUNT }, (_, i) => `${BOX_PREFIX}${String(i + 1).padStart(BOX_COUNT > 99 ? 3 : 2, "0")}`);
-const BOX_CATALOG = { prefix: BOX_PREFIX, count: BOX_COUNT, first: BOX_CODES[0], last: BOX_CODES[BOX_CODES.length - 1] };
-
-// Spots per division: A01…A14, B01…B14 … (.env FABRIC_SPOTS_PER_DIVISION, default 14).
-// Used as the default for new divisions and for «Lugares por división».
-const SPOTS_PER_DIVISION = Math.max(1, Math.min(99, parseInt(process.env.FABRIC_SPOTS_PER_DIVISION, 10) || 14));
-
-// Skytex sends the TRANSFER date in arrival_date. A roll counts as overdue when
-// it has not arrived arrival_date + FABRIC_TRANSIT_DAYS days later (default 0:
-// arrival_date is the expected arrival). Set it to the usual transit time.
-const TRANSIT_DAYS = Math.max(0, Math.min(90, parseInt(process.env.FABRIC_TRANSIT_DAYS, 10) || 0));
-
-// Maximum rolls one container holds — the same for every container
-// (.env FABRIC_BOX_CAPACITY, default 50). Applied to all containers on startup.
-const BOX_CAPACITY = Math.max(1, Math.min(1000, parseInt(process.env.FABRIC_BOX_CAPACITY, 10) || 50));
+//   API         api(), post(), del()
+//   Feedback    FabricUIProvider, useToast(), useConfirm()
+//   Layout      PageHeader, Card, SegTabs, SearchInput, EmptyState, Skeleton
+//   Controls    Button, LocationPicker, ScanBox (hardware scanner + camera)
+//   Data        RollTable (sortable, sticky header), ActionBar (floating
+//               selection bar), Modal, Drawer, RollDrawer (detail + timeline)
+import {
+  useState, useEffect, useCallback, useRef, useMemo, createContext, useContext,
+} from "react";
+import {
+  Camera, CameraOff, X, CheckCircle2, AlertCircle, AlertTriangle, Info, Loader2,
+  Search, ChevronUp, ChevronDown, ChevronsUpDown, MapPin, Package, Clock,
+} from "lucide-react";
+import { API_URL } from "../../lib/masterCodeCatalog";
 
 // ---------------------------------------------------------------------------
-// Field mapping: the fields agreed with Skytex (23 + Weight Unit + Gramaje). Each field accepts its Excel
-// header, its snake_case key and a few likely aliases (English/Spanish), compared
-// after removing accents, spaces and punctuation. Unknown keys are ignored but
-// the full original object is kept in fabric_rolls.raw.
+// API
 // ---------------------------------------------------------------------------
-const FIELDS = [
-  { key: "po_number", label: "Purchase order number", aliases: ["po", "ponumber", "pono", "purchaseorder", "purchaseorderno", "ordendecompra", "oc"] },
-  { key: "supplier", label: "Supplier", aliases: ["proveedor", "suppliername", "vendor"] },
-  { key: "supplier_code", label: "Supplier Code", aliases: ["codigoproveedor", "vendorcode"] },
-  { key: "roll_no", label: "Rollo de tela", aliases: ["roll", "rollno", "rollnumber", "rollo", "rollid", "numerorollo", "norollo", "rollodetela"] },
-  { key: "yards", label: "Yardas", aliases: ["yards", "yds", "yd", "yardage"], type: "number" },
-  { key: "meters", label: "Metros", aliases: ["meters", "metres", "mts", "mt"], type: "number" },
-  { key: "color", label: "Color", aliases: ["colour", "colorname"] },
-  { key: "lot", label: "Lote", aliases: ["lot", "lotno", "batch", "dyelot"] },
-  { key: "width", label: "Width", aliases: ["ancho"] },
-  { key: "width_unit", label: "Width Unit", aliases: ["unidadancho", "widthuom"] },
-  { key: "weight", label: "Weight", aliases: ["peso", "rollweight", "pesorollo"] },
-  { key: "weight_unit", label: "Weight Unit", aliases: ["unidadpeso", "pesounidad", "weightuom", "uompeso"] },
-  { key: "weight_gsm", label: "Gramaje (g/m²)", aliases: ["gsm", "gramaje", "gramajegm2", "grammage", "gm2", "grm2", "gramsm2"] },
-  { key: "composition", label: "Composition", aliases: ["composicion", "content"] },
-  { key: "month_buy", label: "Month Buy", aliases: ["mescompra", "buymonth"] },
-  { key: "fabric_item_number", label: "Fabric item number", aliases: ["itemnumber", "fabricitem", "fabriccode", "articulo"] },
-  { key: "fabric_name", label: "Fabric name", aliases: ["nombretela", "tela", "description"] },
-  { key: "fabric_type", label: "Tipo de tela", aliases: ["typedetela", "fabrictype", "tipo"] },
-  { key: "customer", label: "Cliente", aliases: ["client"] },
-  // Skytex sends the transfer date here; Skyrina treats it as the delivery date (fecha de entrega).
-  { key: "arrival_date", label: "Fecha de llegada", aliases: ["arrivaldate", "fechallegada", "eta", "fechadeentrega", "fechaentrega", "deliverydate", "transferdate", "fechadetransferencia"], type: "date" },
-  { key: "size", label: "Size", aliases: ["talla"] },
-  { key: "item_sku_code", label: "Item SKU code", aliases: ["sku", "skucode", "itemsku"] },
-  { key: "purchase_term", label: "Término de compra", aliases: ["purchaseterm", "incoterm", "terms"] },
-  { key: "import_ref", label: "Importación", aliases: ["import", "pedimento"] },
-  { key: "remarks", label: "Remarks", aliases: ["observaciones", "comentarios", "notes", "comments"] },
-];
-const FIELD_KEYS = FIELDS.map((f) => f.key);
+// All calls go to `${API_URL}/api/fabric-warehouse/...`. The path may be given
+// as "/rolls", "/api/fabric-warehouse/rolls" or even a full URL
+// ("http://localhost:5000/rolls"): it is always normalised, so a hardcoded host
+// can't produce a broken URL. To point at another server change API_URL in
+// lib/masterCodeCatalog (the same base every other module uses).
+const API_PREFIX = "/api/fabric-warehouse";
 
-const normKey = (s) =>
-  String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
-
-const ALIAS = new Map();
-for (const f of FIELDS) {
-  for (const a of [f.key, f.label, ...f.aliases]) {
-    const k = normKey(a);
-    if (k && !ALIAS.has(k)) ALIAS.set(k, f);
-  }
+function fabricUrl(path) {
+  let p = String(path || "");
+  p = p.replace(/^https?:\/\/[^/]+/i, "");          // drop any host
+  if (p.startsWith(API_PREFIX)) p = p.slice(API_PREFIX.length);
+  if (!p.startsWith("/")) p = `/${p}`;
+  return `${String(API_URL || "").replace(/\/+$/, "")}${API_PREFIX}${p}`;
 }
 
-const str = (v) => {
-  if (v == null) return null;
-  const t = String(v).trim();
-  return t.length ? t : null;
-};
-const numOrNull = (v) => {
-  if (v == null || v === "") return null;
-  const n = Number(String(v).replace(/,/g, "").replace(/[^0-9.\-]/g, ""));
-  return Number.isFinite(n) ? n : null;
-};
-// Accepts YYYY-MM-DD, DD/MM/YYYY (Mexico), ISO timestamps and Excel serial days.
-const dateOrNull = (v) => {
-  if (v == null || v === "") return null;
-  if (typeof v === "number" && v > 20000 && v < 80000) {
-    const d = new Date(Date.UTC(1899, 11, 30) + v * 86400000);
-    return d.toISOString().slice(0, 10);
-  }
-  const s = String(v).trim();
-  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
-  m = s.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/);
-  if (m) return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
-  const d = new Date(s);
-  return isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
-};
+const authHeaders = () => ({
+  "Content-Type": "application/json",
+  Authorization: `Bearer ${localStorage.getItem("token")}`,
+});
 
-function normalizeRoll(obj) {
-  const out = {};
-  for (const k of FIELD_KEYS) out[k] = null;
-  if (!obj || typeof obj !== "object") return out;
-  for (const [k, v] of Object.entries(obj)) {
-    const f = ALIAS.get(normKey(k));
-    if (!f || out[f.key] != null) continue;
-    if (v != null && typeof v === "object") continue;
-    out[f.key] = f.type === "number" ? numOrNull(v) : f.type === "date" ? dateOrNull(v) : str(v);
-  }
-  return out;
-}
-
-// Dedup key for a roll: supplier code + roll number.
-const rollKeyOf = (r) => `${String(r.supplier_code || r.supplier || "").trim().toUpperCase()}|${String(r.roll_no || "").trim().toUpperCase()}`;
-
-// ---------------------------------------------------------------------------
-// Upload of the roll list in an Excel / CSV file (Recepción › Escanear rollos).
-// The screen reads the file and sends its cells as rows of values; the header
-// row is found here (any of the first 20 rows) and matched with the same
-// aliases as the Skytex JSON. Every IMPORT_COLUMNS column must be present —
-// the fields of the roll detail plus the roll number. Yardas / Metros and any
-// other agreed field are read when present.
-// ---------------------------------------------------------------------------
-const IMPORT_COLUMNS = [
-  ["roll_no", "Rollo de tela"],
-  ["fabric_name", "Fabric name"], ["color", "Color"],
-  ["lot", "Lote"], ["po_number", "Purchase order number"],
-  ["supplier", "Supplier"], ["customer", "Cliente"],
-  ["supplier_code", "Supplier Code"], ["width", "Width"],
-  ["width_unit", "Width Unit"], ["weight", "Weight"],
-  ["weight_unit", "Weight Unit"], ["weight_gsm", "Gramaje (g/m²)"],
-  ["composition", "Composition"], ["month_buy", "Month Buy"],
-  ["fabric_item_number", "Fabric item number"], ["fabric_type", "Tipo de tela"],
-  ["arrival_date", "Fecha de entrega"], ["size", "Size"],
-  ["item_sku_code", "Item SKU code"], ["purchase_term", "Término de compra"],
-  ["import_ref", "Importación"], ["remarks", "Remarks"],
-].map(([key, label]) => ({ key, label }));
-const IMPORT_MAX_ROWS = 3000;
-
-// Packing lists that come in a supplier's own layout instead of our columns.
-// When the header row has every `detect` column the file is read with this
-// format's map (column header → roll field); the other roll fields stay empty.
-//   Reporte de calidad (Skytex: Folio / Fol Ped / Elemento …):
-//     Fol Ped → PO · SKU → código de tela · Elemento → rollo · Lote → lote
-//     CM → ancho (cm) · GSM → gramaje · Kgs → peso (KG) · Tela → nombre
-//     Variante → color · Mts → metros (yardas = metros / 0.9144)
-const LIST_FORMATS = [
-  {
-    key: "reporte_calidad",
-    label: "Reporte de calidad (Fol Ped · Elemento)",
-    detect: ["Fol Ped", "Elemento", "SKU", "Tela", "Variante"],
-    columns: {
-      po_number: "Fol Ped",
-      fabric_item_number: "SKU",
-      roll_no: "Elemento",
-      lot: "Lote",
-      width: "CM",
-      weight_gsm: "GSM",
-      weight: "Kgs",
-      fabric_name: "Tela",
-      color: "Variante",
-      meters: "Mts",
-    },
-    required: ["Fol Ped", "SKU", "Elemento", "Lote", "CM", "GSM", "Kgs", "Tela", "Variante"],
-    fixed: { width_unit: "cm", weight_unit: "KG" },
-    metersToYards: true,
-  },
-  // Packing list of Sabrina Fashion (hoja «Roll no. list»). Two header rows:
-  //   Description | LOT NO. | R/NO. | ROLLS | QTY   | Net Wt. | Gross Wt.
-  //   PO NO. | ITEM NO: | COLOR |       |       | METER |
-  // Rolls come in groups: the first roll of a group carries PO, item, color and
-  // lot; the next rolls leave them empty (they repeat the group's). The lines
-  // above a group describe it: composition and «WIDTH: 152 CM».
-  //   PO NO. → PO · ITEM NO → código de tela · COLOR → color · LOT NO. → lote
-  //   R/NO. → rollo · QTY (METER) → metros (+ yardas) · Net Wt. → peso (KG)
-  //   descripción → composición · WIDTH → ancho (cm) · nombre de tela → LEGACY
-  {
-    key: "sabrina_pl",
-    label: "Packing list Sabrina (Roll no. list)",
-    headerRows: 2,
-    detect: ["R/NO.", "LOT NO.", "PO NO.", "ITEM NO:", "COLOR", "Net Wt."],
-    columns: {
-      po_number: "PO NO.",
-      fabric_item_number: "ITEM NO:",
-      color: "COLOR",
-      lot: "LOT NO.",
-      roll_no: "R/NO.",
-      meters: ["QTY", "METER"],
-      weight: "Net Wt.",
-    },
-    required: ["PO NO.", "ITEM NO:", "COLOR", "LOT NO.", "R/NO.", "QTY", "Net Wt."],
-    carry: ["po_number", "fabric_item_number", "color", "lot"],
-    groupBy: ["po_number", "fabric_item_number"],
-    descriptionColumn: "fabric_item_number",
-    // Sabrina only sells us one fabric, so its name is always LEGACY.
-    fixed: { weight_unit: "KG", fabric_name: "LEGACY" },
-    metersToYards: true,
-  },
-];
-const FIELD_BY_KEY = new Map(FIELDS.map((f) => [f.key, f]));
-
-// The same row as normalizeRoll would give, but from a format's own columns.
-function rollFromFormat(fmt, col, cells) {
-  const out = {};
-  for (const k of FIELD_KEYS) out[k] = null;
-  for (const [key, idx] of Object.entries(col)) {
-    const f = FIELD_BY_KEY.get(key);
-    const v = cells[idx];
-    if (v != null && typeof v === "object") continue;
-    out[key] = f?.type === "number" ? numOrNull(v) : f?.type === "date" ? dateOrNull(v) : str(v);
-  }
-  if (out.roll_no != null || Object.values(out).some((v) => v != null)) {
-    for (const [k, v] of Object.entries(fmt.fixed || {})) if (out[k] == null) out[k] = v;
-  }
-  if (fmt.metersToYards && out.yards == null && out.meters != null) out.yards = Math.round((out.meters / 0.9144) * 100) / 100;
-  return out;
-}
-
-// Rows of a grouped list (fmt.carry): a roll row has a roll number; the group's
-// values (PO, item, color, lot) are repeated down until the next group, and the
-// text lines above a group become its composition / width.
-// → [{ i, r }] in sheet order (i = index in rows)
-function readGroupedRows(fmt, rows, start, col) {
-  const out = [];
-  const descIdx = col[fmt.descriptionColumn];
-  let carried = {};
-  let pending = [];   // text lines since the last roll
-  let groupDesc = { composition: null, width: null };
-  for (let i = start; i < rows.length; i++) {
-    const cells = rows[i];
-    if (!cells.some(filled)) continue;
-    const first = String(cells.find(filled) ?? "").trim();
-    const r = rollFromFormat(fmt, col, cells);
-    // Totals, «SAY TOTAL …» and repeated headers end the group.
-    if (/^(total|say total|marks)/i.test(first) || normKey(r.roll_no) === normKey(fmt.columns.roll_no)) {
-      carried = {}; pending = []; continue;
-    }
-    // A new PO or item starts a group; a new color or lot alone only changes that value.
-    const startsGroup = (fmt.groupBy || fmt.carry).some((k) => r[k] != null);
-    if (!r.roll_no) {
-      // Description lines sit in the item column, above the group.
-      const text = descIdx != null ? str(cells[descIdx]) : null;
-      if (text && !/^#/.test(text)) pending.push(text);
-      continue;
-    }
-    if (startsGroup) {
-      carried = {};
-      const width = pending.map((t) => /width\s*:?\s*([\d.,]+)\s*(cm|mm|in|inch|\")?/i.exec(t)).find(Boolean);
-      const comp = pending.filter((t) => !/^(width|weight|hs code)\b/i.test(t.trim()));
-      groupDesc = {
-        composition: comp.length ? comp.join(" ").replace(/\s+/g, " ").trim() : null,
-        width: width ? width[1] : null,
-        width_unit: width ? (width[2] || "cm").toLowerCase().replace('"', "in") : null,
-      };
-      pending = [];
-    }
-    for (const k of fmt.carry) {
-      if (r[k] != null) carried[k] = r[k];
-      else r[k] = carried[k] ?? null;
-    }
-    if (r.composition == null) r.composition = groupDesc.composition;
-    if (r.width == null && groupDesc.width) { r.width = groupDesc.width; r.width_unit = r.width_unit || groupDesc.width_unit; }
-    out.push({ i, r });
-  }
-  return out;
-}
-// Column sizes of fabric_rolls: longer text is cut so one cell can't fail the whole file.
-const IMPORT_MAX_LEN = {
-  po_number: 80, supplier: 150, supplier_code: 60, color: 80, lot: 80, width: 40, width_unit: 20,
-  weight: 40, weight_unit: 20, weight_gsm: 40, month_buy: 40, fabric_item_number: 80, fabric_name: 200,
-  fabric_type: 80, customer: 150, size: 40, item_sku_code: 120, purchase_term: 80, import_ref: 120,
-};
-const SCI_NUMBER = /^\d+(?:\.\d+)?E\+?\d+$/i;
-const filled = (c) => c != null && String(c).trim() !== "";
-
-// → { items, errors, duplicates, headerRow, extraColumns } | { status, error, extra }
-function readImportSheet(matrix, firstRow = 1) {
-  const rows = Array.isArray(matrix) ? matrix.map((r) => (Array.isArray(r) ? r : [])) : [];
-  if (!rows.some((r) => r.some(filled))) return { status: 400, error: "El archivo está vacío." };
-
-  // A supplier layout (LIST_FORMATS) is recognised by its own header row.
-  let fmt = null;
-  let head = -1;
-  const namesAt = (i, n) => new Set(rows.slice(i, i + n).flatMap((r) => r.map((c) => normKey(c))).filter(Boolean));
-  for (let i = 0; i < Math.min(rows.length, 20) && !fmt; i++) {
-    const hit = LIST_FORMATS.find((f) => f.detect.every((d) => namesAt(i, f.headerRows || 1).has(normKey(d))));
-    if (hit) { fmt = hit; head = i; }
-  }
-  const headRows = fmt?.headerRows || 1;
-
-  // Header row: among the first 20 rows, the one that names the most fields.
-  let best = 0;
-  if (!fmt) {
-    for (let i = 0; i < Math.min(rows.length, 20); i++) {
-      const n = new Set(rows[i].map((c) => ALIAS.get(normKey(c))?.key).filter(Boolean)).size;
-      if (n > best) { best = n; head = i; }
+export async function api(path, opts = {}) {
+  const res = await fetch(fabricUrl(path), { headers: authHeaders(), ...opts });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 || res.status === 403) {
+    if (/token|Authentication/i.test(data.error || "")) {
+      localStorage.removeItem("token");
+      window.location.href = "/";
     }
   }
-  if (!fmt && best < 2) {
-    const firstFilled = rows.find((r) => r.some(filled)) || [];
-    return {
-      status: 422,
-      error: "No se encontró la fila de encabezados. La primera fila del archivo debe tener los nombres de las columnas.",
-      extra: { code: "missing_columns", missing: IMPORT_COLUMNS.map((f) => f.label), found: firstFilled.filter(filled).map(String), headerRow: null },
-    };
-  }
-
-  // With two header rows, a column's name is both cells joined («QTY METER»).
-  const width = Math.max(...rows.slice(head, head + headRows).map((r) => r.length));
-  const header = Array.from({ length: width }, (_, c) => rows.slice(head, head + headRows)
-    .map((r) => (r[c] == null ? "" : String(r[c]).trim())).filter(Boolean).join(" "));
-  const col = {};
-  let missing;
-  if (fmt) {
-    const at = new Map();
-    for (let r = head; r < head + headRows; r++) {
-      (rows[r] || []).forEach((h, i) => { const k = normKey(h); if (k && !at.has(k)) at.set(k, i); });
-    }
-    for (const [key, names] of Object.entries(fmt.columns)) {
-      const hit = [].concat(names).find((n) => at.has(normKey(n)));
-      if (hit) col[key] = at.get(normKey(hit));
-    }
-    missing = fmt.required.filter((name) => !at.has(normKey(name)));
-  } else {
-    header.forEach((h, i) => {
-      const f = h && ALIAS.get(normKey(h));
-      if (f && col[f.key] == null) col[f.key] = i;
-    });
-    missing = IMPORT_COLUMNS.filter((f) => col[f.key] == null).map((f) => f.label);
-  }
-  const headerRow = firstRow + head + headRows - 1;
-  if (missing.length) {
-    return {
-      status: 422,
-      error: `Faltan ${missing.length} columna(s) en el archivo: ${missing.join(", ")}.`,
-      extra: { code: "missing_columns", missing, found: header.filter(Boolean), headerRow },
-    };
-  }
-
-  const items = [];
-  const errors = [];
-  const duplicates = [];
-  const seen = new Map();
-  const start = head + headRows;
-  const candidates = fmt?.carry
-    ? readGroupedRows(fmt, rows, start, col)
-    : rows.map((cells, i) => ({ i, cells })).slice(start).filter((x) => x.cells.some(filled)).map(({ i, cells }) => {
-        const obj = {};
-        for (const [k, idx] of Object.entries(col)) obj[k] = cells[idx];
-        return { i, r: fmt ? rollFromFormat(fmt, col, cells) : normalizeRoll(obj) };
-      });
-  for (const { i, r } of candidates) {
-    const cells = rows[i];
-    const rowNo = firstRow + i;
-    const raw = {};
-    header.forEach((h, idx) => { if (h && filled(cells[idx])) raw[h] = cells[idx]; });
-    if (!r.roll_no) { errors.push({ row: rowNo, error: "Sin número de rollo" }); continue; }
-    if (SCI_NUMBER.test(r.roll_no)) {
-      errors.push({ row: rowNo, roll_no: r.roll_no, error: "El número de rollo quedó en notación científica. Dé formato de texto a la columna en Excel y guarde de nuevo." });
-      continue;
-    }
-    if (r.roll_no.length > 80) { errors.push({ row: rowNo, roll_no: r.roll_no.slice(0, 30), error: "Número de rollo de más de 80 caracteres" }); continue; }
-    for (const [k, max] of Object.entries(IMPORT_MAX_LEN)) if (r[k] && r[k].length > max) r[k] = r[k].slice(0, max);
-    const key = rollKeyOf(r);
-    if (seen.has(key)) { duplicates.push({ row: rowNo, roll_no: r.roll_no, first: seen.get(key) }); continue; }
-    seen.set(key, rowNo);
-    items.push({ row: rowNo, r, raw, key });
-  }
-  if (items.length > IMPORT_MAX_ROWS) {
-    return { status: 400, error: `Máximo ${IMPORT_MAX_ROWS} rollos por archivo; este tiene ${items.length}. Divídalo en varios archivos.` };
-  }
-  if (!items.length) {
-    return {
-      status: 422,
-      error: errors.length ? `Ningún renglón tiene un número de rollo válido (${errors.length} con error).` : "No hay rollos debajo de los encabezados.",
-      extra: { code: "no_rolls", errors: errors.slice(0, 100), headerRow },
-    };
-  }
-  const used = new Set(Object.values(col));
-  const extraColumns = fmt
-    ? header.filter((h, i) => h && !used.has(i))
-    : header.filter((h) => h && !ALIAS.has(normKey(h)));
-  return { items, errors, duplicates, headerRow, extraColumns, format: fmt ? { key: fmt.key, label: fmt.label } : null };
-}
-
-// Find the first array of objects inside whatever Skytex returns.
-function extractArray(payload) {
-  if (Array.isArray(payload)) return payload;
-  if (!payload || typeof payload !== "object") return [];
-  for (const k of ["data", "rolls", "items", "results", "records", "rows", "value"]) {
-    if (Array.isArray(payload[k])) return payload[k];
-    if (payload[k] && typeof payload[k] === "object") {
-      const inner = extractArray(payload[k]);
-      if (inner.length) return inner;
-    }
-  }
-  for (const v of Object.values(payload)) if (Array.isArray(v) && v.length && typeof v[0] === "object") return v;
-  return [];
-}
-
-async function fetchSkytex(po) {
-  const base = process.env.SKYTEX_API_URL;
-  if (!base) {
-    const e = new Error("La conexión con Skytex no está configurada (SKYTEX_API_URL). Mientras tanto, cargue el JSON de prueba.");
-    e.status = 503;
-    throw e;
-  }
-  const url = new URL(base);
-  if (po) url.searchParams.set(process.env.SKYTEX_PO_PARAM || "po", po);
-  const headers = { Accept: "application/json" };
-  if (process.env.SKYTEX_API_TOKEN) headers.Authorization = `Bearer ${process.env.SKYTEX_API_TOKEN}`;
-  if (process.env.SKYTEX_API_KEY) headers[process.env.SKYTEX_API_KEY_HEADER || "x-api-key"] = process.env.SKYTEX_API_KEY;
-
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 20000);
-  try {
-    const r = await fetch(url, { headers, signal: ctrl.signal });
-    const text = await r.text();
-    if (!r.ok) {
-      const e = new Error(`Skytex respondió ${r.status}: ${text.slice(0, 200)}`);
-      e.status = 502;
-      throw e;
-    }
-    try { return JSON.parse(text); } catch {
-      const e = new Error("Skytex no devolvió un JSON válido.");
-      e.status = 502;
-      throw e;
-    }
-  } catch (err) {
-    if (err.name === "AbortError") {
-      const e = new Error("Skytex no respondió en 20 segundos.");
-      e.status = 504;
-      throw e;
-    }
+  if (!res.ok || data.success === false) {
+    // A 404 without an error text means the server has no such route: usually
+    // it is still running an older fabric-warehouse.js. Say which route failed.
+    const route = `${(opts.method || "GET").toUpperCase()} ${API_PREFIX}${fabricUrl(path).split(API_PREFIX)[1]?.split("?")[0] || ""}`;
+    const msg = data.error || (res.status === 404
+      ? `El servidor no tiene la ruta ${route} (404). Probablemente ejecuta una versión anterior de fabric-warehouse.js: reemplace el archivo junto a server1.js y reinicie el servidor.`
+      : `Error ${res.status}`);
+    const err = new Error(msg);
+    err.data = data;
+    err.status = res.status;
     throw err;
-  } finally {
-    clearTimeout(timer);
   }
+  return data;
 }
-
-// Text from the roll's QR: JSON, "key:value|key:value", "a|b|c" or the plain roll number.
-// What PDA scanners add around a Code 128 label (Skytex rolls: 21521211082608):
-//   • control characters: Enter/Tab suffix, GS (FNC1 in GS1-128)
-//   • AIM symbology identifier when enabled: "]C0", "]C1" (Code 128), "]Q1" (QR)…
-//   • a symbology name some PDA apps prepend: "C128", "CODE128"
-// cleanScan() removes them so the same roll is found however the scanner is set up.
-function cleanScan(raw) {
-  let t = String(raw ?? "").replace(/[\u0000-\u001F\u007F]/g, "").trim();
-  t = t.replace(/^\][A-Za-z][0-9A-Za-z]/, "");
-  // only before a roll number or a spot/container label, never inside other text
-  const m = /^(?:C128|CODE[\s_-]?128)[\s:_-]*(\d{6,}|[A-Z]{1,4}[\s-]?\d{1,4})$/i.exec(t);
-  if (m) t = m[1];
-  return t.trim();
-}
-
-// Spot / container labels can be printed in many ways. This returns the
-// candidate codes found in what the PDA read, in the order to try them:
-//   "A01", "a-01", "LUGAR: A01", "Contenedor F01", "CONT-F01"
-//   "https://…/ubicaciones/A01", "https://…?code=F01"
-//   {"lugar":"A01","contenedor":"F01"}   (JSON: both are returned)
-//   "A01|F01"                             (both are returned)
-// expect "box" puts container-looking codes first; otherwise spots first.
-const LABEL_WORDS = /^(?:LUGAR|UBICACION|UBICACIÓN|UBIC|LOCATION|LOC|POSICION|POSICIÓN|POS|SPOT|CONTENEDOR|CONTAINER|CONT|BOX|CAJA)\b[\s:#=._-]*/i;
-const BOX_KEYS = ["contenedor", "container", "box", "caja", "cont"];
-const SPOT_KEYS = ["lugar", "ubicacion", "location", "loc", "spot", "posicion", "pos"];
-function labelCandidates(raw, expect) {
-  let t = cleanScan(raw);
-  if (!t) return [];
-  const out = [];
-  const push = (v, kind = null) => {
-    const x = String(v ?? "").trim().replace(LABEL_WORDS, "").trim();
-    if (x && x.length <= 40 && !out.some((o) => o.code === x)) out.push({ code: x, kind });
-  };
-  if (t.startsWith("{")) {
-    try {
-      const j = JSON.parse(t);
-      const lower = Object.fromEntries(Object.entries(j || {}).map(([k, v]) => [k.toLowerCase(), v]));
-      for (const k of BOX_KEYS) if (typeof lower[k] === "string" || typeof lower[k] === "number") push(lower[k], "box");
-      for (const k of SPOT_KEYS) if (typeof lower[k] === "string" || typeof lower[k] === "number") push(lower[k], "spot");
-      for (const k of ["code", "codigo", "id", "label", "qr"]) if (typeof lower[k] === "string") push(lower[k]);
-    } catch { /* not JSON */ }
-  } else if (/^https?:\/\//i.test(t)) {
-    try {
-      const u = new URL(t);
-      for (const k of ["code", "codigo", "c", "box", "contenedor", "lugar", "location", "id"]) {
-        const v = u.searchParams.get(k);
-        if (v) push(v, BOX_KEYS.includes(k) ? "box" : SPOT_KEYS.includes(k) ? "spot" : null);
-      }
-      const seg = u.pathname.split("/").filter(Boolean).pop();
-      if (seg) push(decodeURIComponent(seg));
-    } catch { /* bad URL */ }
-  } else if (t.includes("|")) {
-    const parts = t.split("|").map((x) => x.trim()).filter(Boolean);
-    if (parts.length <= 3 && parts.every((x) => x.replace(LABEL_WORDS, "").length <= 12)) parts.forEach((x) => push(x));
-  } else {
-    push(t);
-  }
-  const looksBox = (c) => c.kind === "box" || (c.kind == null && new RegExp(`^${BOX_PREFIX}[\\s-]*\\d{1,3}$`, "i").test(c.code));
-  out.sort((a, b) => (expect === "box" ? looksBox(b) - looksBox(a) : looksBox(a) - looksBox(b)));
-  return out;
-}
-
-function parseRollScan(raw) {
-  const text = cleanScan(raw);
-  if (!text) return null;
-  if (text.startsWith("{")) {
-    try {
-      const n = normalizeRoll(JSON.parse(text));
-      if (n.roll_no) return { roll_no: n.roll_no, supplier_code: n.supplier_code, raw: text };
-    } catch { /* not JSON */ }
-  }
-  if (text.includes(":") && text.includes("|")) {
-    const obj = {};
-    for (const part of text.split("|")) {
-      const i = part.indexOf(":");
-      if (i > 0) obj[part.slice(0, i).trim()] = part.slice(i + 1).trim();
-    }
-    const n = normalizeRoll(obj);
-    if (n.roll_no) return { roll_no: n.roll_no, supplier_code: n.supplier_code, raw: text };
-  }
-  return { roll_no: text, supplier_code: null, raw: text };
-}
+export const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body || {}) });
+export const del = (path) => api(path, { method: "DELETE" });
 
 // ---------------------------------------------------------------------------
-// Schema
+// Domain constants
 // ---------------------------------------------------------------------------
-async function initSchema({ pool, setSchema }) {
-  const client = await pool.connect();
+export const FABRIC_FIELDS = [
+  { key: "po_number", label: "Purchase order number", short: "PO" },
+  { key: "supplier", label: "Supplier" },
+  { key: "supplier_code", label: "Supplier Code" },
+  { key: "roll_no", label: "Rollo de tela", short: "Rollo" },
+  { key: "yards", label: "Yardas", type: "number" },
+  { key: "meters", label: "Metros", type: "number" },
+  { key: "color", label: "Color" },
+  { key: "lot", label: "Lote" },
+  { key: "width", label: "Width" },
+  { key: "width_unit", label: "Width Unit" },
+  { key: "weight", label: "Weight" },
+  { key: "weight_unit", label: "Weight Unit" },
+  { key: "weight_gsm", label: "Gramaje (g/m²)" },
+  { key: "composition", label: "Composition" },
+  { key: "month_buy", label: "Month Buy" },
+  { key: "fabric_item_number", label: "Fabric item number" },
+  { key: "fabric_name", label: "Fabric name" },
+  { key: "fabric_type", label: "Tipo de tela" },
+  { key: "customer", label: "Cliente" },
+  { key: "arrival_date", label: "Fecha de entrega" },
+  { key: "size", label: "Size" },
+  { key: "item_sku_code", label: "Item SKU code" },
+  { key: "purchase_term", label: "Término de compra" },
+  { key: "import_ref", label: "Importación" },
+  { key: "remarks", label: "Remarks" },
+];
+
+export const STATUS = {
+  requested: { label: "En Skytex", cls: "bg-amber-50 text-amber-700 ring-amber-600/20", dot: "bg-amber-500" },
+  assigned: { label: "Esperando llegada", cls: "bg-sky-50 text-sky-700 ring-sky-600/20", dot: "bg-sky-500" },
+  in_stock: { label: "En inventario", cls: "bg-emerald-50 text-emerald-700 ring-emerald-600/20", dot: "bg-emerald-500" },
+  at_inspection: { label: "En inspección", cls: "bg-violet-50 text-violet-700 ring-violet-600/20", dot: "bg-violet-500" },
+  returned: { label: "Devuelto", cls: "bg-slate-100 text-slate-600 ring-slate-500/20", dot: "bg-slate-400" },
+  cancelled: { label: "Cancelado", cls: "bg-slate-50 text-slate-400 ring-slate-400/20", dot: "bg-slate-300" },
+};
+
+export const MOVE_LABEL = {
+  requested: "Solicitado a Skytex",
+  location_set: "Contenedor asignado",
+  received: "Recibido en almacén",
+  relocated: "Cambio de contenedor",
+  box_moved: "El contenedor cambió de lugar",
+  inspection_out: "Enviado a inspección",
+  inspection_back: "Regresó de inspección",
+  supplier_return: "Devuelto a proveedor",
+  cancelled: "Solicitud cancelada",
+  receive_undone: "Recepción deshecha",
+};
+
+// ---------------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------------
+export const num = (v, digits = 0) =>
+  v == null || v === "" || Number.isNaN(Number(v))
+    ? "—"
+    : Number(v).toLocaleString("es-MX", { maximumFractionDigits: digits, minimumFractionDigits: 0 });
+
+export const fmtDateTime = (ts) => {
+  if (!ts) return "—";
+  const d = new Date(ts);
+  return isNaN(d.getTime()) ? "—" : d.toLocaleString("es-MX", { dateStyle: "short", timeStyle: "short" });
+};
+export const fmtTime = (ts) => {
+  if (!ts) return "—";
+  const d = new Date(ts);
+  return isNaN(d.getTime()) ? "—" : d.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" });
+};
+export const timeAgo = (ts) => {
+  if (!ts) return "—";
+  const s = Math.floor((Date.now() - new Date(ts).getTime()) / 1000);
+  if (s < 60) return "hace un momento";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `hace ${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `hace ${h} h`;
+  return `hace ${Math.floor(h / 24)} d`;
+};
+
+// Where a roll is: «F01 · A01» = container F01, parked on spot A01 of division A.
+// «F01 (sin lugar)» = the container was moved and its new spot is not scanned yet.
+export const locationText = (r) =>
+  r?.status === "requested" && !r?.box_code ? "En Skytex"
+  : r?.box_code
+    ? r.location_code ? `${r.box_code} · ${r.location_code}` : `${r.box_code} (sin lugar)`
+    : r?.location_code ? `${r.location_code} (sin contenedor)` : "—";
+
+// Sort key that keeps F2 before F10.
+export const boxSortKey = (r) => `${r?.box_code || "~"}-${r?.location_code || ""}`;
+
+export const todayStr = (offsetDays = 0) => {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
+export const cx = (...a) => a.filter(Boolean).join(" ");
+
+// Tell the layout that data changed (refreshes the sidebar badges).
+export const notifyChange = () => window.dispatchEvent(new Event("fabric:changed"));
+
+// Scanner feedback tones.
+export function beep(kind = "ok") {
   try {
-    await setSchema(client);
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = beep._ctx || (beep._ctx = new Ctx());
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.connect(g); g.connect(ctx.destination);
+    o.frequency.value = kind === "ok" ? 880 : kind === "dup" ? 520 : 260;
+    g.gain.value = 0.08;
+    o.start();
+    o.stop(ctx.currentTime + (kind === "ok" ? 0.09 : 0.2));
+  } catch { /* blocked */ }
+}
 
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_containers(
-        id BIGSERIAL PRIMARY KEY,
-        code VARCHAR(40) UNIQUE NOT NULL,
-        name VARCHAR(120),
-        notes TEXT,
-        is_active BOOLEAN NOT NULL DEFAULT TRUE,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-      );
-    `);
+export function vibrate(pattern) { try { navigator.vibrate?.(pattern); } catch { /* not supported */ } }
 
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_locations(
-        id BIGSERIAL PRIMARY KEY,
-        container_id BIGINT NOT NULL REFERENCES fabric_containers(id) ON DELETE CASCADE,
-        code VARCHAR(40) NOT NULL,
-        capacity INT,
-        sort_order INT NOT NULL DEFAULT 0,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        UNIQUE (container_id, code)
-      );
-    `);
-
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_rolls(
-        id BIGSERIAL PRIMARY KEY,
-        skytex_key VARCHAR(200) UNIQUE NOT NULL,
-        po_number VARCHAR(80),
-        supplier VARCHAR(150),
-        supplier_code VARCHAR(60),
-        roll_no VARCHAR(80) NOT NULL,
-        yards NUMERIC(12,2),
-        meters NUMERIC(12,2),
-        color VARCHAR(80),
-        lot VARCHAR(80),
-        width VARCHAR(40),
-        width_unit VARCHAR(20),
-        weight VARCHAR(40),
-        weight_unit VARCHAR(20),
-        weight_gsm VARCHAR(40),
-        composition TEXT,
-        month_buy VARCHAR(40),
-        fabric_item_number VARCHAR(80),
-        fabric_name VARCHAR(200),
-        fabric_type VARCHAR(80),
-        customer VARCHAR(150),
-        arrival_date DATE,
-        size VARCHAR(40),
-        item_sku_code VARCHAR(120),
-        purchase_term VARCHAR(80),
-        import_ref VARCHAR(120),
-        remarks TEXT,
-        raw JSONB,
-        status VARCHAR(20) NOT NULL DEFAULT 'requested',
-        container_id BIGINT REFERENCES fabric_containers(id) ON DELETE SET NULL,
-        location_id BIGINT REFERENCES fabric_locations(id) ON DELETE SET NULL,
-        inspection_result VARCHAR(20),
-        requested_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
-        requested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        location_set_at TIMESTAMPTZ,
-        received_at TIMESTAMPTZ,
-        received_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
-        out_at TIMESTAMPTZ,
-        out_reason TEXT,
-        out_reference VARCHAR(120),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        CONSTRAINT chk_fabric_roll_status CHECK (status IN
-          ('requested','assigned','arrived','temporary','in_stock','at_inspection','returned','cancelled'))
-      );
-    `);
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_status ON fabric_rolls(status);");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_roll_no ON fabric_rolls(UPPER(roll_no));");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_po ON fabric_rolls(po_number);");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_location ON fabric_rolls(location_id);");
-    // source = 'skytex' (requested from Skytex) or 'scan' (scanned on arrival
-    // without a request; linked to Skytex data later when it is requested).
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS source VARCHAR(20) NOT NULL DEFAULT 'skytex';");
-    // Optional: the exact text of a position's QR label when it is not just its code.
-    await client.query("ALTER TABLE fabric_locations ADD COLUMN IF NOT EXISTS qr_code VARCHAR(120);");
-
-    // Yard layout:
-    //   fabric_containers → the DIVISIONS of the yard (A, B, C, D, E). The table
-    //                       keeps its old name so existing data and FKs still work.
-    //   fabric_locations  → the SPOTS of each division (A01…A30).
-    //   fabric_boxes      → the physical CONTAINERS (F01…F80), see below.
-    // fabric_locations.box_code is only read once, to migrate the first version
-    // (container code stored on the spot) into fabric_boxes.
-    await client.query("ALTER TABLE fabric_locations ADD COLUMN IF NOT EXISTS box_code VARCHAR(40);");
-
-    // Weight Unit and Gramaje (added after the first 23 fields). Rolls loaded
-    // before keep their Skytex data in «raw», so their values are filled in here.
-    // Reconciliation: a roll received without a Skytex request (source = 'scan')
-    // stays on the dashboard until it is requested (it is then linked) or
-    // someone marks it as reviewed with a note.
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS unrequested_reviewed_at TIMESTAMPTZ;");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS unrequested_reviewed_by BIGINT;");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS unrequested_note TEXT;");
-    // Transfers pushed by Skytex (one row per transfer_id; resends update it).
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_skytex_transfers(
-        transfer_id VARCHAR(120) PRIMARY KEY,
-        event VARCHAR(40),
-        first_received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        last_received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        times_received INT NOT NULL DEFAULT 1,
-        roll_count INT NOT NULL DEFAULT 0,
-        payload JSONB,
-        last_result JSONB
-      );
-    `);
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS transfer_id VARCHAR(120);");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_transfer ON fabric_rolls(transfer_id);");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS weight_unit VARCHAR(20);");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS weight_gsm VARCHAR(40);");
-    await client.query(`
-      UPDATE fabric_rolls r SET
-        weight_unit = COALESCE(r.weight_unit, (
-          SELECT LEFT(NULLIF(TRIM(e.value #>> '{}'), ''), 20) FROM jsonb_each(r.raw) e
-           WHERE jsonb_typeof(e.value) IN ('string','number')
-             AND regexp_replace(lower(e.key), '[^a-z0-9]', '', 'g') IN ('weightunit','unidadpeso','pesounidad','weightuom','uompeso')
-           LIMIT 1)),
-        weight_gsm = COALESCE(r.weight_gsm, (
-          SELECT LEFT(NULLIF(TRIM(e.value #>> '{}'), ''), 40) FROM jsonb_each(r.raw) e
-           WHERE jsonb_typeof(e.value) IN ('string','number')
-             AND regexp_replace(lower(e.key), '[^a-z0-9]', '', 'g') IN ('weightgsm','gramajegm','gsm','gramaje','grammage','gm2','grm2','gramsm2')
-           LIMIT 1))
-       WHERE jsonb_typeof(r.raw) = 'object' AND (r.weight_unit IS NULL OR r.weight_gsm IS NULL)
-    `);
-    await client.query("DROP INDEX IF EXISTS uq_fabric_locations_box;");
-
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_roll_movements(
-        id BIGSERIAL PRIMARY KEY,
-        roll_id BIGINT NOT NULL REFERENCES fabric_rolls(id) ON DELETE CASCADE,
-        type VARCHAR(30) NOT NULL,
-        from_location_id BIGINT REFERENCES fabric_locations(id) ON DELETE SET NULL,
-        to_location_id BIGINT REFERENCES fabric_locations(id) ON DELETE SET NULL,
-        reference VARCHAR(120),
-        reason TEXT,
-        user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-      );
-    `);
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_moves_type_date ON fabric_roll_movements(type, created_at);");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_moves_roll ON fabric_roll_movements(roll_id);");
-    // Container on the from/to spot at the time of the move (containers can be moved later).
-    await client.query("ALTER TABLE fabric_roll_movements ADD COLUMN IF NOT EXISTS from_box_code VARCHAR(40);");
-    await client.query("ALTER TABLE fabric_roll_movements ADD COLUMN IF NOT EXISTS to_box_code VARCHAR(40);");
-
-    // Containers F01…F80. A container is parked on at most one spot and a spot
-    // holds at most one container (unique location_id). location_id = NULL means
-    // the container was moved and its new spot has not been scanned yet; it keeps
-    // its rolls. capacity = rolls the container holds (NULL = no limit).
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_boxes(
-        id BIGSERIAL PRIMARY KEY,
-        code VARCHAR(40) NOT NULL,
-        location_id BIGINT REFERENCES fabric_locations(id) ON DELETE SET NULL,
-        capacity INT,
-        is_active BOOLEAN NOT NULL DEFAULT TRUE,
-        placed_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-      );
-    `);
-    await client.query("CREATE UNIQUE INDEX IF NOT EXISTS uq_fabric_boxes_code ON fabric_boxes(UPPER(code));");
-    await client.query("CREATE UNIQUE INDEX IF NOT EXISTS uq_fabric_boxes_location ON fabric_boxes(location_id) WHERE location_id IS NOT NULL;");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS box_id BIGINT REFERENCES fabric_boxes(id) ON DELETE SET NULL;");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_box ON fabric_rolls(box_id);");
-    // Migration from the first version (container code stored on the spot).
-    await client.query(`
-      INSERT INTO fabric_boxes (code, location_id, capacity, placed_at)
-      SELECT UPPER(l.box_code), l.id, l.capacity, now() FROM fabric_locations l
-       WHERE l.box_code IS NOT NULL
-      ON CONFLICT DO NOTHING;
-    `);
-    await client.query(`
-      UPDATE fabric_rolls r SET box_id = b.id
-        FROM fabric_boxes b
-       WHERE r.box_id IS NULL AND r.location_id = b.location_id
-         AND r.status IN ('assigned','in_stock','at_inspection');
-    `);
-    await client.query("UPDATE fabric_locations SET box_code = NULL WHERE box_code IS NOT NULL;");
-
-    // The container catalog (F01…F80): create the missing ones (without a spot)
-    // and make sure they are active.
-    await client.query(
-      `INSERT INTO fabric_boxes (code, capacity)
-       SELECT c, $2 FROM unnest($1::text[]) AS c
-        WHERE NOT EXISTS (SELECT 1 FROM fabric_boxes b WHERE UPPER(b.code) = c)`,
-      [BOX_CODES, BOX_CAPACITY]
-    );
-    // One capacity for every container (and the spots, used as fallback).
-    await client.query(`UPDATE fabric_boxes SET capacity = $1 WHERE capacity IS DISTINCT FROM $1`, [BOX_CAPACITY]);
-    await client.query(`UPDATE fabric_locations SET capacity = $1 WHERE capacity IS DISTINCT FROM $1`, [BOX_CAPACITY]);
-    await client.query(`UPDATE fabric_boxes SET is_active = TRUE WHERE UPPER(code) = ANY($1::text[]) AND NOT is_active`, [BOX_CODES]);
-    // Codes outside the catalog (typed by mistake earlier) are retired when they
-    // hold no rolls. Ones that still hold rolls stay until the rolls are moved.
-    await client.query(
-      `UPDATE fabric_boxes b SET is_active = FALSE, location_id = NULL
-        WHERE b.is_active AND NOT (UPPER(b.code) = ANY($1::text[]))
-          AND NOT EXISTS (SELECT 1 FROM fabric_rolls r WHERE r.box_id = b.id AND r.status IN ('assigned','in_stock','at_inspection'))`,
-      [BOX_CODES]
-    );
-
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_inspection_requests(
-        id BIGSERIAL PRIMARY KEY,
-        request_no VARCHAR(20) UNIQUE,
-        status VARCHAR(20) NOT NULL DEFAULT 'open',
-        notes TEXT,
-        requested_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
-        requested_by_name VARCHAR(120),
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        sent_at TIMESTAMPTZ,
-        CONSTRAINT chk_fabric_insp_status CHECK (status IN ('open','partial','sent','cancelled'))
-      );
-    `);
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_inspection_request_items(
-        request_id BIGINT NOT NULL REFERENCES fabric_inspection_requests(id) ON DELETE CASCADE,
-        roll_id BIGINT NOT NULL REFERENCES fabric_rolls(id) ON DELETE CASCADE,
-        sent_at TIMESTAMPTZ,
-        PRIMARY KEY (request_id, roll_id)
-      );
-    `);
-
-    // Recepción in three steps: 1 scan the rolls that arrived (status 'arrived'),
-    // 2 put them in a container (spot + container scanned → 'in_stock'),
-    // 3 when no container has room, a temporary place with a reason ('temporary').
-    // planned_box_code keeps the container a roll was reserved in before it
-    // arrived; it is only a hint for step 2.
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS arrived_at TIMESTAMPTZ;");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS arrived_by BIGINT;");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS planned_box_code VARCHAR(40);");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS temp_place VARCHAR(120);");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS temp_reason TEXT;");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS temp_at TIMESTAMPTZ;");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS temp_by BIGINT;");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_arrived_at ON fabric_rolls(arrived_at);");
-    // Packing list a roll came on (Excel/CSV loaded in Recepción): who sent it
-    // (Skytex, Ray or any other name typed by the user), the file and when.
-    // A roll still to arrive with list_origin set is «por escanear» (its packing
-    // list is here); without it, it is still «en Skytex, esperando llegada».
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS list_origin VARCHAR(60);");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS list_file VARCHAR(150);");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS list_loaded_at TIMESTAMPTZ;");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_rolls_list_origin ON fabric_rolls(list_origin);");
-    // Databases created before: widen the status check once (it is not rebuilt on every start).
-    const chk = await client.query(
-      `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
-        WHERE conname = 'chk_fabric_roll_status' AND conrelid = 'fabric_rolls'::regclass`
-    );
-    if (!chk.rows[0] || !chk.rows[0].def.includes("temporary")) {
-      await client.query("ALTER TABLE fabric_rolls DROP CONSTRAINT IF EXISTS chk_fabric_roll_status;");
-      await client.query(
-        `ALTER TABLE fabric_rolls ADD CONSTRAINT chk_fabric_roll_status CHECK (status IN
-          ('requested','assigned','arrived','temporary','in_stock','at_inspection','returned','cancelled'))`
-      );
-    }
-
-    // Return from inspection with the measured balance (Inspección › Recibir).
-    //   fabric_rolls.yards / meters  → become the balance measured by inspection
-    //   orig_yards / orig_meters     → what the roll had before its first inspection
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS orig_yards NUMERIC(12,2);");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS orig_meters NUMERIC(12,2);");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS inspected_at TIMESTAMPTZ;");
-    await client.query("ALTER TABLE fabric_rolls ADD COLUMN IF NOT EXISTS inspected_by BIGINT;");
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_inspection_returns(
-        id BIGSERIAL PRIMARY KEY,
-        roll_id BIGINT NOT NULL REFERENCES fabric_rolls(id) ON DELETE CASCADE,
-        result VARCHAR(20) NOT NULL,
-        yards_before NUMERIC(12,2),
-        meters_before NUMERIC(12,2),
-        yards_balance NUMERIC(12,2) NOT NULL,
-        meters_balance NUMERIC(12,2) NOT NULL,
-        box_id BIGINT REFERENCES fabric_boxes(id) ON DELETE SET NULL,
-        box_code VARCHAR(40),
-        location_id BIGINT REFERENCES fabric_locations(id) ON DELETE SET NULL,
-        location_code VARCHAR(40),
-        note TEXT,
-        user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-      );
-    `);
-    // A first draft of this feature also asked for kg; it is not used.
-    await client.query("ALTER TABLE fabric_inspection_returns DROP COLUMN IF EXISTS kg_before;");
-    await client.query("ALTER TABLE fabric_inspection_returns DROP COLUMN IF EXISTS kg_balance;");
-    await client.query("ALTER TABLE fabric_rolls DROP COLUMN IF EXISTS balance_kg;");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_insp_returns_date ON fabric_inspection_returns(created_at);");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_insp_returns_roll ON fabric_inspection_returns(roll_id);");
-
-    // Inventory audits (Inventario › Auditoría).
-    // Own table names (fabric_inventory_*): some databases already have an
-    // unrelated «fabric_audits» table, which must not be touched.
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_inventory_audits(
-        id BIGSERIAL PRIMARY KEY,
-        box_id BIGINT REFERENCES fabric_boxes(id) ON DELETE SET NULL,
-        box_code VARCHAR(40),
-        location_id BIGINT,
-        location_code VARCHAR(40),
-        container_code VARCHAR(40),
-        status VARCHAR(20) NOT NULL DEFAULT 'open',
-        expected INT NOT NULL DEFAULT 0,
-        found INT NOT NULL DEFAULT 0,
-        missing INT NOT NULL DEFAULT 0,
-        extra INT NOT NULL DEFAULT 0,
-        unknown INT NOT NULL DEFAULT 0,
-        accuracy NUMERIC(5,2),
-        yards_expected NUMERIC(14,2) NOT NULL DEFAULT 0,
-        yards_found NUMERIC(14,2) NOT NULL DEFAULT 0,
-        note TEXT,
-        started_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
-        finished_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
-        started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        finished_at TIMESTAMPTZ
-      );
-    `);
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS fabric_inventory_audit_items(
-        id BIGSERIAL PRIMARY KEY,
-        audit_id BIGINT NOT NULL REFERENCES fabric_inventory_audits(id) ON DELETE CASCADE,
-        roll_id BIGINT REFERENCES fabric_rolls(id) ON DELETE SET NULL,
-        roll_no VARCHAR(80) NOT NULL,
-        expected BOOLEAN NOT NULL DEFAULT FALSE,
-        result VARCHAR(20) NOT NULL,
-        yards NUMERIC(12,2),
-        system_status VARCHAR(30),
-        system_box_code VARCHAR(40),
-        system_location_code VARCHAR(40),
-        fixed_at TIMESTAMPTZ,
-        scanned_at TIMESTAMPTZ,
-        scanned_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
-        UNIQUE (audit_id, roll_no)
-      );
-    `);
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_box ON fabric_inventory_audits(box_id, finished_at);");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_date ON fabric_inventory_audits(finished_at);");
-    await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audit_items_audit ON fabric_inventory_audit_items(audit_id);");
-
-    console.log("✅ fabric-warehouse tables ready in prod_db_schema");
-  } finally {
-    client.release();
-  }
+export function downloadCsv(filename, columns, rows) {
+  const esc = (v) => {
+    const s = v == null ? "" : String(v);
+    return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const lines = [columns.map((c) => esc(c.label)).join(",")];
+  for (const r of rows) lines.push(columns.map((c) => esc(typeof c.get === "function" ? c.get(r) : r[c.key])).join(","));
+  const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
 // ---------------------------------------------------------------------------
-// Routes
+// Toasts + confirm dialog (provided once by the layout)
 // ---------------------------------------------------------------------------
-function registerFabricWarehouse(app, deps) {
-  const { authenticateToken, pool, setSchema } = deps;
-  const BASE = "/api/fabric-warehouse";
+const UICtx = createContext({
+  toast: (t) => console.log("[toast]", t),
+  confirm: async (o) => window.confirm(typeof o === "string" ? o : o?.title || "¿Continuar?"),
+  openRoll: () => {},
+});
 
-  // Tables are created on first use (CREATE TABLE IF NOT EXISTS), so the module
-  // works even when the server does not run migrations at startup (Lambda).
-  // Runs once per process; retried on the next request if it fails.
-  let schemaReady = null;
-  const ensureSchema = () => {
-    if (!schemaReady) {
-      schemaReady = initSchema({ pool, setSchema }).catch((e) => { schemaReady = null; throw e; });
+export const useToast = () => useContext(UICtx).toast;
+export const useConfirm = () => useContext(UICtx).confirm;
+export const useRollDrawer = () => useContext(UICtx).openRoll;
+
+const TOAST_STYLE = {
+  ok: { icon: CheckCircle2, cls: "text-emerald-600" },
+  err: { icon: AlertCircle, cls: "text-red-600" },
+  warn: { icon: AlertTriangle, cls: "text-amber-600" },
+  info: { icon: Info, cls: "text-indigo-600" },
+};
+
+export function FabricUIProvider({ children }) {
+  const [toasts, setToasts] = useState([]);
+  const [dialog, setDialog] = useState(null);
+  const [roll, setRoll] = useState(null);
+  const idRef = useRef(0);
+
+  const dismiss = useCallback((id) => setToasts((t) => t.filter((x) => x.id !== id)), []);
+  const toast = useCallback((t) => {
+    const id = ++idRef.current;
+    const item = typeof t === "string" ? { kind: "info", text: t } : t;
+    setToasts((prev) => [...prev.slice(-3), { id, kind: "info", ...item }]);
+    setTimeout(() => dismiss(id), item.kind === "err" ? 7000 : 4500);
+  }, [dismiss]);
+
+  const confirm = useCallback((opts) => new Promise((resolve) => {
+    const o = typeof opts === "string" ? { title: opts } : opts;
+    setDialog({ ...o, resolve });
+  }), []);
+  const closeDialog = (v) => { dialog?.resolve(v); setDialog(null); };
+
+  const value = useMemo(() => ({ toast, confirm, openRoll: setRoll }), [toast, confirm]);
+
+  return (
+    <UICtx.Provider value={value}>
+      {children}
+
+      {/* Toast stack */}
+      <div className="fixed z-[70] bottom-4 right-4 left-4 sm:left-auto flex flex-col gap-2 sm:w-96 pointer-events-none" aria-live="polite">
+        {toasts.map((t) => {
+          const S = TOAST_STYLE[t.kind] || TOAST_STYLE.info;
+          return (
+            <div key={t.id} className="pointer-events-auto bg-white rounded-xl shadow-lg ring-1 ring-slate-900/10 p-3 flex gap-3 items-start fab-toast-in">
+              <S.icon className={cx("w-5 h-5 shrink-0 mt-0.5", S.cls)} />
+              <div className="flex-1 text-sm text-slate-700">
+                {t.title && <div className="font-semibold text-slate-900">{t.title}</div>}
+                <div>{t.text}</div>
+                {t.action && (
+                  <button onClick={() => { t.action.onClick(); dismiss(t.id); }} className="mt-1 text-sm font-semibold text-indigo-600 hover:text-indigo-800">
+                    {t.action.label}
+                  </button>
+                )}
+              </div>
+              <button onClick={() => dismiss(t.id)} className="text-slate-400 hover:text-slate-700" aria-label="Cerrar aviso"><X className="w-4 h-4" /></button>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Confirm dialog */}
+      <Modal
+        open={!!dialog}
+        onClose={() => closeDialog(false)}
+        title={dialog?.title}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => closeDialog(false)}>{dialog?.cancelLabel || "Cancelar"}</Button>
+            <Button variant={dialog?.danger ? "danger" : "primary"} onClick={() => closeDialog(true)} autoFocus>
+              {dialog?.confirmLabel || "Confirmar"}
+            </Button>
+          </>
+        }
+      >
+        {dialog?.text && <div className="text-sm text-slate-600">{dialog.text}</div>}
+      </Modal>
+
+      <RollDrawer roll={roll} onClose={() => setRoll(null)} />
+
+      <style>{`
+        @keyframes fabToastIn { from { opacity: 0; transform: translateY(8px) } to { opacity: 1; transform: none } }
+        .fab-toast-in { animation: fabToastIn .18s ease-out }
+        @keyframes fabPop { 0% { transform: scale(.97); opacity: .4 } 100% { transform: none; opacity: 1 } }
+        .fab-pop { animation: fabPop .22s ease-out }
+        @media (prefers-reduced-motion: reduce) { .fab-toast-in, .fab-pop { animation: none } }
+        .fab-tnum { font-variant-numeric: tabular-nums }
+        .fab-fade { animation: fabFade .18s ease-out }
+        @keyframes fabFade { from { opacity: 0 } to { opacity: 1 } }
+        .no-scrollbar { scrollbar-width: none } .no-scrollbar::-webkit-scrollbar { display: none }
+        .fab-t9 { font-size: 9px; line-height: 12px } .fab-t10 { font-size: 10px; line-height: 13px } .fab-t11 { font-size: 11px; line-height: 14px }
+        .fab-r3 { border-radius: 3px }
+        /* Custom-value Tailwind classes used by these screens, defined here too so
+           they work even when the project's Tailwind build does not generate them. */
+        .text-\\[11px\\]{font-size:11px} .text-\\[10px\\]{font-size:10px} .text-\\[9px\\]{font-size:9px} .max-h-\\[40vh\\]{max-height:40vh} .max-h-\\[45vh\\]{max-height:45vh} .max-h-\\[55vh\\]{max-height:55vh} .max-h-\\[70vh\\]{max-height:70vh} .max-h-\\[90vh\\]{max-height:90vh} .z-\\[60\\]{z-index:60} .z-\\[70\\]{z-index:70} .min-w-\\[160px\\]{min-width:160px} .min-w-\\[180px\\]{min-width:180px} .min-w-\\[200px\\]{min-width:200px} .min-w-\\[220px\\]{min-width:220px} .min-w-\\[240px\\]{min-width:240px} .min-w-\\[1\\.25rem\\]{min-width:1.25rem} .max-w-\\[260px\\]{max-width:260px} .aspect-\\[4\\/3\\]{aspect-ratio:4/3} .w-\\[calc\\(100\\%-2rem\\)\\]{width:calc(100% - 2rem)} .w-\\[18px\\]{width:18px} .h-\\[18px\\]{height:18px} .shadow-\\[0_1px_2px_rgba\\(15\\,23\\,42\\,0\\.04\\)\\]{box-shadow:0 1px 2px rgba(15,23,42,0.04)} .gap-\\[3px\\]{gap:3px} .backdrop-blur-\\[2px\\]{-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)} .-left-\\[7px\\]{left:-7px} @media (min-width:640px){.sm\\:w-\\[460px\\]{width:460px}} @media (min-width:1280px){.xl\\:max-h-\\[calc\\(100vh-6rem\\)\\]{max-height:calc(100vh - 6rem)}}
+      `}</style>
+    </UICtx.Provider>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Basic building blocks
+// ---------------------------------------------------------------------------
+const BTN = {
+  primary: "bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm",
+  secondary: "bg-white text-slate-700 ring-1 ring-inset ring-slate-300 hover:bg-slate-50",
+  ghost: "text-slate-600 hover:bg-slate-100",
+  danger: "bg-red-600 text-white hover:bg-red-700 shadow-sm",
+  success: "bg-emerald-600 text-white hover:bg-emerald-700 shadow-sm",
+  dark: "bg-slate-900 text-white hover:bg-slate-800 shadow-sm",
+  onDark: "text-slate-200 hover:bg-white/10 hover:text-white",
+  onDarkDanger: "text-red-300 hover:bg-white/10 hover:text-red-200",
+};
+export function Button({ variant = "primary", size = "md", icon: Icon, loading = false, className = "", children, ...rest }) {
+  const sz = size === "sm" ? "px-2.5 py-1.5 text-xs gap-1.5" : size === "lg" ? "px-5 py-3 text-base gap-2" : "px-3.5 py-2 text-sm gap-2";
+  return (
+    <button
+      type="button"
+      {...rest}
+      disabled={rest.disabled || loading}
+      className={cx(
+        "inline-flex items-center justify-center rounded-lg font-medium transition whitespace-nowrap",
+        "focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1",
+        "disabled:opacity-40 disabled:cursor-not-allowed",
+        BTN[variant], sz, className
+      )}
+    >
+      {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : Icon ? <Icon className={size === "sm" ? "w-3.5 h-3.5" : "w-4 h-4"} /> : null}
+      {children}
+    </button>
+  );
+}
+
+export function PageHeader({ title, subtitle, actions, children }) {
+  return (
+    <div className="flex flex-wrap items-end gap-3 justify-between">
+      <div className="min-w-0">
+        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">{title}</h1>
+        {subtitle && <p className="text-sm text-slate-500 mt-1 max-w-2xl">{subtitle}</p>}
+      </div>
+      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+      {children}
+    </div>
+  );
+}
+
+export function Card({ className = "", children, ...rest }) {
+  return <section {...rest} className={cx("bg-white rounded-2xl ring-1 ring-slate-200 shadow-[0_1px_2px_rgba(15,23,42,0.04)]", className)}>{children}</section>;
+}
+export function CardHeader({ title, subtitle, actions, className = "" }) {
+  return (
+    <div className={cx("px-5 py-3.5 border-b border-slate-100 flex flex-wrap items-center gap-3", className)}>
+      <div className="min-w-0">
+        <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
+        {subtitle && <p className="text-xs text-slate-500">{subtitle}</p>}
+      </div>
+      {actions && <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>}
+    </div>
+  );
+}
+
+export function StatusBadge({ status }) {
+  const s = STATUS[status] || { label: status || "—", cls: "bg-slate-100 text-slate-500 ring-slate-400/20", dot: "bg-slate-400" };
+  return (
+    <span className={cx("inline-flex items-center gap-1.5 text-xs rounded-full px-2 py-0.5 font-medium whitespace-nowrap ring-1 ring-inset", s.cls)}>
+      <span className={cx("w-1.5 h-1.5 rounded-full", s.dot)} />{s.label}
+    </span>
+  );
+}
+
+export function Pill({ tone = "slate", children }) {
+  const t = {
+    slate: "bg-slate-100 text-slate-600", red: "bg-red-50 text-red-700", amber: "bg-amber-50 text-amber-700",
+    violet: "bg-violet-50 text-violet-700", emerald: "bg-emerald-50 text-emerald-700", indigo: "bg-indigo-50 text-indigo-700",
+  }[tone];
+  return <span className={cx("text-xs rounded-md px-1.5 py-0.5 font-medium whitespace-nowrap", t)}>{children}</span>;
+}
+
+// Kept for older screens; new screens use StatCard.
+export function Tile({ icon: Icon, label, value, sub, accent = "slate" }) {
+  return <StatCard icon={Icon} label={label} value={value} sub={sub} tone={accent === "gray" ? "slate" : accent} />;
+}
+
+export function StatCard({ icon: Icon, label, value, sub, tone = "slate", onClick }) {
+  const tones = {
+    slate: "text-slate-600 bg-slate-100", amber: "text-amber-700 bg-amber-100", emerald: "text-emerald-700 bg-emerald-100",
+    indigo: "text-indigo-700 bg-indigo-100", sky: "text-sky-700 bg-sky-100", violet: "text-violet-700 bg-violet-100", red: "text-red-700 bg-red-100",
+  };
+  const Tag = onClick ? "button" : "div";
+  return (
+    <Tag
+      onClick={onClick}
+      className={cx(
+        "text-left bg-white rounded-2xl ring-1 ring-slate-200 p-4 flex items-start gap-3",
+        onClick && "hover:ring-indigo-300 hover:shadow-sm transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+      )}
+    >
+      {Icon && <span className={cx("w-9 h-9 rounded-xl flex items-center justify-center shrink-0", tones[tone] || tones.slate)}><Icon className="w-[18px] h-[18px]" /></span>}
+      <div className="min-w-0">
+        <div className="text-xs font-medium text-slate-500">{label}</div>
+        <div className="text-2xl font-semibold text-slate-900 fab-tnum leading-tight mt-0.5">{typeof value === "number" ? num(value) : value ?? "—"}</div>
+        {sub && <div className="text-xs text-slate-400 mt-0.5">{sub}</div>}
+      </div>
+    </Tag>
+  );
+}
+
+export function SegTabs({ tabs, value, onChange, size = "md" }) {
+  return (
+    <div className="inline-flex p-1 rounded-xl bg-slate-100 gap-1 overflow-x-auto max-w-full" role="tablist">
+      {tabs.map((t) => {
+        const on = t.key === value;
+        return (
+          <button
+            key={t.key}
+            role="tab"
+            aria-selected={on}
+            onClick={() => onChange(t.key)}
+            className={cx(
+              "inline-flex items-center gap-2 rounded-lg font-medium whitespace-nowrap transition",
+              size === "sm" ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm",
+              on ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-800"
+            )}
+          >
+            {t.icon && <t.icon className="w-4 h-4" />}
+            {t.label}
+            {t.count != null && (
+              <span className={cx("text-xs rounded-full px-1.5 min-w-[1.25rem] text-center fab-tnum", on ? "bg-indigo-100 text-indigo-700" : "bg-slate-200 text-slate-600")}>
+                {t.count}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function SearchInput({ value, onChange, placeholder = "Buscar…", className = "", inputRef }) {
+  return (
+    <div className={cx("relative", className)}>
+      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+      <input
+        ref={inputRef}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className="w-full pl-9 pr-8 py-2 rounded-lg bg-white ring-1 ring-inset ring-slate-300 text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+      />
+      {value && (
+        <button onClick={() => onChange("")} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700" aria-label="Limpiar búsqueda">
+          <X className="w-4 h-4" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+export const inputCls = "px-3 py-2 rounded-lg bg-white ring-1 ring-inset ring-slate-300 text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500";
+
+export function Field({ label, hint, children, className = "" }) {
+  return (
+    <label className={cx("flex flex-col gap-1.5", className)}>
+      <span className="text-xs font-medium text-slate-600">{label}</span>
+      {children}
+      {hint && <span className="text-xs text-slate-400">{hint}</span>}
+    </label>
+  );
+}
+
+export function EmptyState({ icon: Icon = Package, title, text, action }) {
+  return (
+    <div className="py-14 px-6 text-center">
+      <div className="mx-auto w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center">
+        <Icon className="w-6 h-6" />
+      </div>
+      <div className="mt-3 text-sm font-semibold text-slate-800">{title}</div>
+      {text && <div className="mt-1 text-sm text-slate-500 max-w-md mx-auto">{text}</div>}
+      {action && <div className="mt-4">{action}</div>}
+    </div>
+  );
+}
+
+export function SkeletonRows({ rows = 6, cols = 6 }) {
+  return (
+    <div className="p-4 space-y-3 animate-pulse" aria-label="Cargando">
+      {Array.from({ length: rows }).map((_, i) => (
+        <div key={i} className="flex gap-4">
+          {Array.from({ length: cols }).map((__, j) => (
+            <div key={j} className="h-3.5 rounded bg-slate-100 flex-1" style={{ maxWidth: j === 0 ? 90 : undefined }} />
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function ProgressBar({ value = 0, max = 100, tone = "indigo", className = "h-1.5" }) {
+  const pct = max > 0 ? Math.min(100, Math.round((value / max) * 100)) : 0;
+  const t = { indigo: "bg-indigo-500", emerald: "bg-emerald-500", amber: "bg-amber-500", red: "bg-red-500", violet: "bg-violet-500", sky: "bg-sky-500" }[tone];
+  return (
+    <div className={cx("w-full rounded-full bg-slate-100 overflow-hidden", className)}>
+      <div className={cx("h-full rounded-full transition-all", t)} style={{ width: `${pct}%` }} />
+    </div>
+  );
+}
+
+export function Banner({ kind = "info", children, onClose }) {
+  const cls = {
+    ok: "bg-emerald-50 text-emerald-800 ring-emerald-200",
+    err: "bg-red-50 text-red-700 ring-red-200",
+    warn: "bg-amber-50 text-amber-800 ring-amber-200",
+    info: "bg-indigo-50 text-indigo-800 ring-indigo-200",
+  }[kind];
+  const S = TOAST_STYLE[kind] || TOAST_STYLE.info;
+  return (
+    <div className={cx("px-4 py-3 rounded-xl ring-1 ring-inset text-sm flex items-start gap-3", cls)}>
+      <S.icon className="w-4 h-4 mt-0.5 shrink-0" />
+      <div className="flex-1">{children}</div>
+      {onClose && <button onClick={onClose} className="opacity-60 hover:opacity-100" aria-label="Cerrar"><X className="w-4 h-4" /></button>}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Overlays
+// ---------------------------------------------------------------------------
+function useEscape(open, onClose) {
+  useEffect(() => {
+    if (!open) return undefined;
+    const h = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [open, onClose]);
+}
+
+export function Modal({ open, onClose, title, children, footer, size = "md" }) {
+  useEscape(open, onClose);
+  if (!open) return null;
+  const w = { sm: "max-w-md", md: "max-w-lg", lg: "max-w-2xl", xl: "max-w-4xl" }[size];
+  return (
+    <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center p-0 sm:p-4" role="dialog" aria-modal="true">
+      <div className="absolute inset-0 bg-slate-900/40 backdrop-blur-[2px]" onClick={onClose} />
+      <div className={cx("relative w-full bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl max-h-[90vh] flex flex-col fab-pop", w)}>
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center gap-3">
+          <h3 className="text-base font-semibold text-slate-900">{title}</h3>
+          <button onClick={onClose} className="ml-auto text-slate-400 hover:text-slate-700" aria-label="Cerrar"><X className="w-5 h-5" /></button>
+        </div>
+        <div className="px-5 py-4 overflow-y-auto">{children}</div>
+        {footer && <div className="px-5 py-3 border-t border-slate-100 flex justify-end gap-2 bg-slate-50/60 rounded-b-2xl">{footer}</div>}
+      </div>
+    </div>
+  );
+}
+
+export function Drawer({ open, onClose, title, subtitle, children, footer }) {
+  useEscape(open, onClose);
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-[60]" role="dialog" aria-modal="true">
+      <div className="absolute inset-0 bg-slate-900/30" onClick={onClose} />
+      <aside className="absolute right-0 top-0 h-full w-full sm:w-[460px] bg-white shadow-2xl flex flex-col fab-pop">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-start gap-3">
+          <div className="min-w-0">
+            <div className="text-base font-semibold text-slate-900 truncate">{title}</div>
+            {subtitle && <div className="text-sm text-slate-500">{subtitle}</div>}
+          </div>
+          <button onClick={onClose} className="ml-auto text-slate-400 hover:text-slate-700" aria-label="Cerrar"><X className="w-5 h-5" /></button>
+        </div>
+        <div className="flex-1 overflow-y-auto">{children}</div>
+        {footer && <div className="px-5 py-3 border-t border-slate-100 flex gap-2">{footer}</div>}
+      </aside>
+    </div>
+  );
+}
+
+// Roll detail: every Skytex field + its movement timeline. Opened from any
+// table row (useRollDrawer) or the global search.
+export function RollDrawer({ roll, onClose }) {
+  const [history, setHistory] = useState(null);
+  useEffect(() => {
+    if (!roll?.id) return;
+    setHistory(null);
+    api(`/rolls/${roll.id}/history`).then((d) => setHistory(d.history || [])).catch(() => setHistory([]));
+  }, [roll?.id]);
+
+  const close = useCallback(() => onClose(), [onClose]);
+  if (!roll) return null;
+  const main = ["fabric_name", "color", "lot", "po_number", "supplier", "customer"];
+  return (
+    <Drawer open onClose={close} title={<span className="font-mono">{roll.roll_no}</span>} subtitle={roll.fabric_name || roll.supplier || "Rollo"}>
+      <div className="p-5 space-y-5">
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusBadge status={roll.status} />
+          {roll.inspection_result === "rejected" && <Pill tone="red">Rechazado en inspección</Pill>}
+          {roll.inspection_result === "approved" && <Pill tone="emerald">Aprobado en inspección</Pill>}
+          {roll.days_in_stock != null && <Pill tone={roll.days_in_stock >= 30 ? "red" : "slate"}>{roll.days_in_stock} días en almacén</Pill>}
+        </div>
+
+        <div className="grid grid-cols-3 gap-3">
+          <div className="rounded-xl bg-slate-50 p-3 col-span-3 sm:col-span-1">
+            <div className="text-xs text-slate-500 flex items-center gap-1"><MapPin className="w-3.5 h-3.5" /> Ubicación</div>
+            <div className="text-lg font-semibold text-slate-900">{locationText(roll)}</div>
+          </div>
+          <div className="rounded-xl bg-slate-50 p-3">
+            <div className="text-xs text-slate-500">Yardas</div>
+            <div className="text-lg font-semibold text-slate-900 fab-tnum">{num(roll.yards, 2)}</div>
+          </div>
+          <div className="rounded-xl bg-slate-50 p-3">
+            <div className="text-xs text-slate-500">Metros</div>
+            <div className="text-lg font-semibold text-slate-900 fab-tnum">{num(roll.meters, 2)}</div>
+          </div>
+        </div>
+
+        <div>
+          <div className="text-xs font-semibold text-slate-500 mb-2">Datos de Skytex</div>
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-sm">
+            {[...main.map((k) => FABRIC_FIELDS.find((f) => f.key === k)), ...FABRIC_FIELDS.filter((f) => !main.includes(f.key) && !["roll_no", "yards", "meters"].includes(f.key))].map((f) => (
+              <div key={f.key} className="min-w-0">
+                <dt className="text-xs text-slate-400">{f.label}</dt>
+                <dd className="text-slate-800 break-words">{roll[f.key] ?? "—"}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+
+        <div>
+          <div className="text-xs font-semibold text-slate-500 mb-2">Historial</div>
+          {history == null ? (
+            <div className="text-sm text-slate-400 flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Cargando…</div>
+          ) : history.length === 0 ? (
+            <div className="text-sm text-slate-400">Sin movimientos.</div>
+          ) : (
+            <ol className="relative border-l-2 border-dashed border-slate-200 ml-1.5 space-y-4">
+              {history.map((m) => (
+                <li key={m.id} className="ml-4">
+                  <span className="absolute -left-[7px] mt-1 w-3 h-3 rounded-full bg-white ring-2 ring-indigo-400" />
+                  <div className="text-sm font-medium text-slate-800">{MOVE_LABEL[m.type] || m.type}</div>
+                  <div className="text-xs text-slate-500">
+                    {fmtDateTime(m.created_at)}
+                    {m.user_name && <> · {m.user_name}</>}
+                  </div>
+                  {(m.from_location || m.to_location || m.reference || m.reason) && (
+                    <div className="text-xs text-slate-500 mt-0.5">
+                      {m.from_location && <>De {m.from_location} </>}
+                      {m.to_location && <>→ {m.to_location} </>}
+                      {m.reference && <>· Ref. {m.reference} </>}
+                      {m.reason && <>· {m.reason === "approved" ? "aprobado" : m.reason === "rejected" ? "rechazado" : m.reason}</>}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      </div>
+    </Drawer>
+  );
+}
+
+// Floating selection bar: appears at the bottom while rows are selected.
+export function ActionBar({ count, summary, onClear, children }) {
+  if (!count) return null;
+  return (
+    <div className="fixed z-40 bottom-4 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-4xl fab-pop">
+      <div className="bg-slate-900 text-white rounded-2xl shadow-2xl px-4 py-3 flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-2">
+          <span className="bg-white text-slate-900 rounded-lg px-2 py-0.5 text-sm font-semibold fab-tnum">{count}</span>
+          <span className="text-sm text-slate-300">seleccionados{summary ? <> · {summary}</> : null}</span>
+        </div>
+        <button onClick={onClear} className="text-xs text-slate-400 hover:text-white underline underline-offset-2">Quitar selección</button>
+        <div className="ml-auto flex flex-wrap items-center gap-2 [&_select]:text-slate-900">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Scanner input
+// ---------------------------------------------------------------------------
+// pda: on Android PDAs (Zebra, Honeywell…) the hardware scanner types into the
+// box, so the on-screen keyboard is kept closed (inputMode="none"). The ⌨
+// button opens it when someone needs to type a code by hand.
+// Input for PDA scanners in keyboard mode (the scanner "types" the code).
+// Made to never miss a scan:
+//   • it is never disabled (a disabled input loses focus and the next scan is
+//     typed nowhere); scans that arrive while the previous one is still being
+//     processed are queued
+//   • it takes the focus back after every scan and when the window regains it
+//   • if the focus is somewhere else (a button), a fast burst of keys is
+//     captured anyway
+//   • the scan ends with Enter, Tab, or — for scanners without a suffix — a
+//     short pause after a fast burst of 3+ characters (typing by hand is slower
+//     and never triggers it)
+//   • scanners in "fill / direct input" mode put the whole code in the field
+//     at once (no key presses): 3+ characters arriving in one go also count
+//     as a complete scan
+const SCAN_GAP_MS = 45;     // max time between characters of a scanner burst
+const SCAN_IDLE_MS = 160;   // pause that ends a burst without Enter/Tab
+
+export function ScanBox({ onScan, busy = false, placeholder = "Escanee el QR del rollo…", autoFocus = true, size = "md", pda = false }) {
+  const [value, setValue] = useState("");
+  const [keyboard, setKeyboard] = useState(!pda);
+  const ref = useRef(null);
+  const valueRef = useRef("");
+  const busyRef = useRef(busy);       // parent says it is still working
+  const runningRef = useRef(false);   // a scan is being processed here
+  const queue = useRef([]);
+  const burst = useRef({ last: 0, fast: 0, timer: 0 });
+  const [focused, setFocused] = useState(false);
+  busyRef.current = busy;
+
+  const setVal = useCallback((v) => { valueRef.current = v; setValue(v); }, []);
+  const focus = useCallback(() => {
+    const el = ref.current;
+    const active = document.activeElement;
+    // Don't steal focus from other inputs the user is typing in.
+    if (el && active !== el && !(active && /INPUT|TEXTAREA|SELECT/.test(active.tagName))) el.focus();
+  }, []);
+
+  // Queued scans run one by one, each only after the screen has updated with
+  // the previous result (e.g. the container scan after the spot scan).
+  const drainRef = useRef(() => {});
+  const run = useCallback(async (t) => {
+    runningRef.current = true;
+    try { await onScan(t); } finally {
+      runningRef.current = false;
+      setTimeout(() => drainRef.current(), 40);
     }
-    return schemaReady;
+  }, [onScan]);
+  drainRef.current = () => {
+    if (runningRef.current || busyRef.current) return;
+    const next = queue.current.shift();
+    if (next) run(next);
   };
 
-  const withClient = (handler) => async (req, res) => {
-    try {
-      await ensureSchema();
-    } catch (err) {
-      console.error("❌ fabric-warehouse schema:", err.message);
-      return res.status(500).json({ success: false, error: `No se pudieron crear las tablas del almacén de tela: ${err.message}` });
-    }
-    const client = await pool.connect();
-    try {
-      await setSchema(client);
-      await handler(req, res, client);
-    } catch (err) {
-      try { await client.query("ROLLBACK"); } catch {}
-      console.error("❌ fabric-warehouse:", err.message);
-      if (!res.headersSent) res.status(err.status || 500).json({ success: false, error: err.message });
-    } finally {
-      client.release();
-    }
-  };
+  const submit = useCallback((text) => {
+    clearTimeout(burst.current.timer);
+    burst.current.fast = 0;
+    const t = String(text ?? "").trim();
+    setVal("");
+    if (!t) return;
+    if (runningRef.current || busyRef.current || queue.current.length) { queue.current.push(t); return; }
+    run(t);
+  }, [run, setVal]);
 
-  const fail = (res, status, error, extra = {}) => res.status(status).json({ success: false, error, ...extra });
-  const idList = (v) =>
-    Array.isArray(v) ? [...new Set(v.map((n) => parseInt(n, 10)).filter((n) => Number.isInteger(n) && n > 0))] : [];
+  // Back to the input when work finishes, and when the window gets the focus.
+  useEffect(() => {
+    if (!autoFocus) return undefined;
+    ref.current?.focus();
+    window.addEventListener("focus", focus);
+    return () => window.removeEventListener("focus", focus);
+  }, [autoFocus, focus]);
+  useEffect(() => {
+    if (busy) return;
+    if (autoFocus) setTimeout(focus, 0);
+    setTimeout(() => drainRef.current(), 40);
+  }, [busy, autoFocus, focus]);
 
-  // Container codes are saved with each movement (containers move later).
-  // fromBox defaults to the container on the from-spot; toBox to the roll's
-  // current container (movements are logged after the roll is updated).
-  const logMove = (client, { rollId, type, from = null, to = null, reference = null, reason = null, userId = null, fromBox = null, toBox = null }) =>
-    client.query(
-      `INSERT INTO fabric_roll_movements (roll_id, type, from_location_id, to_location_id, reference, reason, user_id,
-                                          from_box_code, to_box_code)
-       VALUES ($1::bigint, $2, $3::bigint, $4::bigint, $5, $6, $7,
-               COALESCE($8::text, (SELECT code FROM fabric_boxes WHERE location_id = $3::bigint)),
-               COALESCE($9::text, CASE WHEN $4::bigint IS NOT NULL THEN
-                 (SELECT b.code FROM fabric_rolls r JOIN fabric_boxes b ON b.id = r.box_id WHERE r.id = $1::bigint) END))`,
-      [rollId, type, from, to, reference, reason, userId, fromBox, toBox]
-    );
+  // Scanner bursts typed while the focus is on a button / the page.
+  useEffect(() => {
+    if (!autoFocus) return undefined;
+    const onKey = (e) => {
+      const el = ref.current;
+      const a = document.activeElement;
+      if (!el || a === el || (a && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) || a?.isContentEditable) return;
+      if (document.querySelector("[role=dialog], [aria-modal=true]")) return; // a dialog is open
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key.length === 1) {
+        e.preventDefault();
+        el.focus();
+        track();
+        setVal(valueRef.current + e.key);
+      } else if ((e.key === "Enter" || e.key === "Tab") && valueRef.current) {
+        e.preventDefault();
+        el.focus();
+        submit(valueRef.current);
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [autoFocus, submit, setVal]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // "f1", "F-01", "f 01" → "F01"
-  const normBox = (v) => {
-    const t = String(v ?? "").trim().toUpperCase().replace(/[\s-]+/g, "");
-    if (!t) return null;
-    const m = /^([A-Z]+)(\d+)$/.exec(t);
-    if (!m) return t;
-    const width = m[1] === BOX_PREFIX ? BOX_CODES[0].length - BOX_PREFIX.length : 2;
-    return `${m[1]}${String(Number(m[2])).padStart(width, "0")}`;
-  };
-
-  // Shared SELECT for a roll with its container, location and days in stock.
-  const ROLL_SELECT = `
-    SELECT r.*,
-           to_char(r.arrival_date, 'YYYY-MM-DD') AS arrival_date,
-           c.code AS container_code, c.name AS container_name,   -- division (A–E)
-           c.code AS division_code,
-           l.code AS location_code,                              -- spot (A01)
-           b.code AS box_code,                                   -- container (F01)
-           CASE WHEN r.received_at IS NOT NULL
-                THEN FLOOR(EXTRACT(EPOCH FROM (COALESCE(r.out_at, now()) - r.received_at)) / 86400)::int
-           END AS days_in_stock,
-           (SELECT ir.request_no
-              FROM fabric_inspection_request_items it
-              JOIN fabric_inspection_requests ir ON ir.id = it.request_id
-             WHERE it.roll_id = r.id AND ir.status IN ('open','partial')
-             ORDER BY ir.id DESC LIMIT 1) AS open_inspection_request
-      FROM fabric_rolls r
-      LEFT JOIN fabric_containers c ON c.id = r.container_id
-      LEFT JOIN fabric_locations  l ON l.id = r.location_id
-      LEFT JOIN fabric_boxes      b ON b.id = r.box_id`;
-
-  // Marks Skytex rows that Skyrina already requested.
-  async function withRequestStatus(client, rows) {
-    const keys = rows.map(rollKeyOf);
-    const { rows: found } = await client.query(
-      `SELECT skytex_key, status, id FROM fabric_rolls WHERE skytex_key = ANY($1::text[])`,
-      [keys]
-    );
-    const byKey = new Map(found.map((r) => [r.skytex_key, r]));
-    return rows.map((r) => {
-      const hit = byKey.get(rollKeyOf(r));
-      return { ...r, _key: rollKeyOf(r), local_status: hit ? hit.status : null, local_id: hit ? hit.id : null };
-    });
+  // The whole code arrived in one go (scanner fill mode): send it after a
+  // moment, unless an Enter/Tab arrives first.
+  function inserted() {
+    const b = burst.current;
+    clearTimeout(b.timer);
+    b.fast = 0;
+    b.timer = setTimeout(() => { if (valueRef.current) submit(valueRef.current); }, 120);
   }
 
-  function filterRows(rows, query) {
-    const active = FIELD_KEYS.filter((k) => str(query[k]));
-    if (!active.length) return rows;
-    return rows.filter((r) =>
-      active.every((k) => String(r[k] ?? "").toLowerCase().includes(String(query[k]).trim().toLowerCase()))
-    );
+  // Timing of the characters: a fast burst followed by a pause = one scan.
+  function track() {
+    const now = Date.now();
+    const b = burst.current;
+    b.fast = now - b.last <= SCAN_GAP_MS ? b.fast + 1 : 0;
+    b.last = now;
+    clearTimeout(b.timer);
+    if (b.fast >= 2) b.timer = setTimeout(() => { if (valueRef.current) submit(valueRef.current); }, SCAN_IDLE_MS);
   }
 
-  // ======================================================================
-  //  SKYTEX
-  // ======================================================================
+  const lg = size === "lg";
+  return (
+    <div className="flex flex-wrap items-stretch gap-2">
+      <div className={cx(
+        "flex-1 flex items-center gap-3 rounded-xl bg-white ring-2 transition",
+        focused ? "ring-indigo-500" : "ring-amber-300",
+        lg ? "px-4 py-3" : "px-3 py-2"
+      )} style={{ minWidth: 240 }} onClick={() => ref.current?.focus()}>
+        <span className="relative flex w-2.5 h-2.5" title={focused ? "Listo para escanear" : "Toque aquí para escanear"}>
+          {focused && <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60 animate-ping" />}
+          <span className={cx("relative inline-flex rounded-full w-2.5 h-2.5", focused ? "bg-emerald-500" : "bg-amber-400")} />
+        </span>
+        <input
+          ref={ref}
+          value={value}
+          onChange={(e) => {
+            const v = e.target.value;
+            if (v.length - valueRef.current.length >= 3) inserted(); else track();
+            setVal(v);
+          }}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || (e.key === "Tab" && valueRef.current)) { e.preventDefault(); submit(valueRef.current); }
+          }}
+          inputMode={keyboard ? "text" : "none"}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          enterKeyHint="go"
+          placeholder={focused ? placeholder : "Toque aquí para activar el escáner"}
+          className={cx("flex-1 min-w-0 bg-transparent font-mono focus:outline-none placeholder:font-sans placeholder:text-slate-400", lg ? "text-lg" : "text-sm")}
+          aria-label="Código escaneado"
+        />
+        {busy && <Loader2 className="w-4 h-4 animate-spin text-slate-400" />}
+        {pda && (
+          <button
+            type="button"
+            onClick={() => { setKeyboard((k) => !k); setTimeout(() => ref.current?.focus(), 0); }}
+            className={cx("text-xs rounded-md px-2 py-1 ring-1", keyboard ? "bg-indigo-50 text-indigo-700 ring-indigo-200" : "text-slate-400 ring-slate-200")}
+            aria-label={keyboard ? "Ocultar teclado" : "Escribir con teclado"}
+            title={keyboard ? "Ocultar teclado" : "Escribir con teclado"}
+          >⌨</button>
+        )}
+      </div>
+      <Button size={lg ? "lg" : "md"} onClick={() => submit(valueRef.current)} disabled={!value.trim()}>Registrar</Button>
+      <CameraScanner onScan={submit} large={lg} />
+    </div>
+  );
+}
 
-  app.get(`${BASE}/fields`, authenticateToken, (req, res) => {
-    res.json({ success: true, fields: FIELDS.map(({ key, label, type }) => ({ key, label, type: type || "text" })), agingDays: AGING_DAYS });
-  });
+function CameraScanner({ onScan, large }) {
+  const [supported] = useState(() => typeof window !== "undefined" && "BarcodeDetector" in window);
+  const [on, setOn] = useState(false);
+  const [err, setErr] = useState(null);
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const rafRef = useRef(null);
+  const lastRef = useRef({ text: "", at: 0 });
 
-  // Live pull. Any of the agreed field keys can be passed as a filter (contains match).
-  app.get(`${BASE}/skytex/rolls`, authenticateToken, withClient(async (req, res, client) => {
-    const payload = await fetchSkytex(str(req.query.po_number));
-    const source = extractArray(payload);
-    const rows = source.map((o) => ({ ...normalizeRoll(o), _raw: o })).filter((r) => r.roll_no);
-    const filtered = filterRows(rows, req.query);
-    res.json({ success: true, source: "skytex", total: rows.length, rolls: await withRequestStatus(client, filtered) });
-  }));
+  const stop = useCallback(() => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    rafRef.current = null;
+    if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    setOn(false);
+  }, []);
+  useEffect(() => () => stop(), [stop]);
 
-  // Test JSON (pasted or uploaded) through the same mapper. Body: { data, filters? }
-  app.post(`${BASE}/skytex/preview`, authenticateToken, withClient(async (req, res, client) => {
-    let data = req.body?.data;
-    if (typeof data === "string") {
-      try { data = JSON.parse(data); } catch { return fail(res, 400, "El texto no es un JSON válido."); }
-    }
-    const source = extractArray(data);
-    if (!source.length) return fail(res, 400, "No se encontró una lista de rollos en el JSON.");
-    const rows = source.map((o) => ({ ...normalizeRoll(o), _raw: o }));
-    const missing = rows.filter((r) => !r.roll_no).length;
-    const valid = rows.filter((r) => r.roll_no);
-    // transfer_id / event belong to the push envelope, not to the roll fields.
-    const ENVELOPE = new Set(["transferid", "idtransfer", "idtransferencia", "transferencia", "transfer", "folio", "foliotransferencia", "event", "type"]);
-    const unmapped = [...new Set(source.flatMap((o) => Object.keys(o || {}))
-      .filter((k) => !ALIAS.has(normKey(k)) && !ENVELOPE.has(normKey(k))))];
-    res.json({
-      success: true,
-      source: "file",
-      total: valid.length,
-      skippedWithoutRoll: missing,
-      unmappedKeys: unmapped,
-      rolls: await withRequestStatus(client, filterRows(valid, req.body?.filters || {})),
-    });
-  }));
-
-  // Request the selected rolls. Body: { rolls: [normalized rows (+ _raw)] }
-  app.post(`${BASE}/requests`, authenticateToken, withClient(async (req, res, client) => {
-    const input = Array.isArray(req.body?.rolls) ? req.body.rolls : [];
-    if (!input.length) return fail(res, 400, "Seleccione al menos un rollo.");
-    if (input.length > 2000) return fail(res, 400, "Máximo 2000 rollos por solicitud.");
-
-    await client.query("BEGIN");
-    const created = [];
-    const duplicates = [];
-    const linked = [];
-    for (const item of input) {
-      const r = normalizeRoll(item);
-      if (!r.roll_no) continue;
-      const key = rollKeyOf(r);
-
-      // Already scanned on arrival without a request → fill in its Skytex data.
-      const scanned = await client.query(
-        `SELECT id FROM fabric_rolls WHERE source = 'scan' AND UPPER(roll_no) = UPPER($1) LIMIT 1`, [r.roll_no]
-      );
-      if (scanned.rows.length) {
-        const sets = FIELD_KEYS.map((k, i) => `${k} = COALESCE($${i + 3}, ${k})`).join(", ");
-        await client.query(
-          `UPDATE fabric_rolls SET skytex_key = $2, ${sets}, source = 'skytex',
-                  raw = $${FIELD_KEYS.length + 3}, updated_at = now()
-            WHERE id = $1`,
-          [scanned.rows[0].id, key, ...FIELD_KEYS.map((k) => r[k]), JSON.stringify(item._raw ?? item)]
-        );
-        linked.push(r.roll_no);
-        continue;
-      }
-
-      const cols = ["skytex_key", ...FIELD_KEYS, "raw", "requested_by"];
-      const vals = [key, ...FIELD_KEYS.map((k) => r[k]), JSON.stringify(item._raw ?? item), req.user?.id ?? null];
-      const ins = await client.query(
-        `INSERT INTO fabric_rolls (${cols.join(",")})
-         VALUES (${cols.map((_, i) => `$${i + 1}`).join(",")})
-         ON CONFLICT (skytex_key) DO NOTHING
-         RETURNING id, roll_no`,
-        vals
-      );
-      if (ins.rows.length) {
-        created.push(ins.rows[0]);
-        await logMove(client, { rollId: ins.rows[0].id, type: "requested", reference: r.po_number, userId: req.user?.id });
-      } else {
-        // A cancelled request can be requested again.
-        const again = await client.query(
-          `UPDATE fabric_rolls
-              SET status = 'requested', container_id = NULL, location_id = NULL, box_id = NULL, location_set_at = NULL,
-                  requested_by = $2, requested_at = now(), updated_at = now()
-            WHERE skytex_key = $1 AND status = 'cancelled'
-            RETURNING id, roll_no`,
-          [key, req.user?.id ?? null]
-        );
-        if (again.rows.length) {
-          created.push(again.rows[0]);
-          await logMove(client, { rollId: again.rows[0].id, type: "requested", reference: r.po_number, userId: req.user?.id });
-        } else {
-          duplicates.push(r.roll_no);
-        }
-      }
-    }
-    await client.query("COMMIT");
-    res.json({ success: true, created: created.length, duplicates, linked });
-  }));
-
-  // ======================================================================
-  //  PUSH FROM SKYTEX: POST /skytex/transfers
-  // ======================================================================
-  // Skytex calls this every time it registers a transfer to Skyrina, with the
-  // same JSON as the sample (the 25 agreed fields) plus a transfer_id:
-  //   { "transfer_id": "TR-2026-000123", "event": "transfer", "data": [ {roll}, … ] }
-  // (transfer_id may also come inside each roll.)
-  //
-  // Auth, in this order (see the header of this file for the env vars):
-  //   1. X-Origin-Verify (only through CloudFront)       -> 403
-  //   2. caller IP in FABRIC_SKYTEX_ALLOWED_IPS, if set  -> 403
-  //   3. HMAC signature (X-Skytex-Signature + X-Skytex-Timestamp) when sent or
-  //      required; otherwise header "X-Api-Key: <FABRIC_SKYTEX_WEBHOOK_KEY>"
-  //      (or Authorization: Bearer)                      -> 401
-  //
-  // Idempotent — sending the same transfer_id again (retry or correction):
-  //   • rolls already registered are UPDATED with the new data (never duplicated)
-  //   • new rolls are added (status «En Skytex», ready to reserve a container)
-  //   • rolls of that transfer that are no longer in the resend and have not
-  //     arrived yet are cancelled (reported in the reply); rolls already
-  //     received are never touched
-  //   • a roll scanned on arrival before its data came is linked to it
-  //
-  // Replies: 200 ok (also for resends) · 400 invalid JSON / no transfer_id ·
-  //   401 wrong key · 422 no valid rolls · 503 not configured · 500 our error.
-  //   Retry only on 5xx / network errors; 4xx means the payload must be fixed.
-  const webhookKey = () => String(process.env.FABRIC_SKYTEX_WEBHOOK_KEY || "").trim();
-  const sameKey = (a, b) => {
-    const x = Buffer.from(String(a)), y = Buffer.from(String(b));
-    return x.length === y.length && crypto.timingSafeEqual(x, y);
-  };
-  const TRANSFER_KEYS = ["transferid", "idtransfer", "idtransferencia", "transferencia", "transfer", "folio", "foliotransferencia"];
-  const findTransferId = (obj) => {
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
-    for (const [k, v] of Object.entries(obj)) {
-      if (TRANSFER_KEYS.includes(normKey(k)) && (typeof v === "string" || typeof v === "number") && String(v).trim()) {
-        return String(v).trim().slice(0, 120);
-      }
-    }
-    return null;
-  };
-
-  // --- Extra checks for the Skytex push (each one is off until configured) ---
-  const SIGNATURE_TOLERANCE_S = 300; // 5 minutes: older signed requests are treated as replays
-
-  const allowedSkytexIps = () =>
-    String(process.env.FABRIC_SKYTEX_ALLOWED_IPS || "").split(",").map((s) => s.trim()).filter(Boolean);
-
-  // CloudFront-Viewer-Address is "1.2.3.4:5678" (IPv4) or "2001:db8::1:5678" (IPv6).
-  const viewerIp = (req) => {
-    const v = String(req.get("cloudfront-viewer-address") || "").trim();
-    if (!v) return null;
-    const m = v.match(/^\[?([^\]]+?)\]?:\d+$/);
-    return m ? m[1] : v;
-  };
-
-  const signatureRequired = () => String(process.env.FABRIC_SKYTEX_REQUIRE_SIGNATURE || "").trim().toLowerCase() === "true";
-
-  // Returns { sent, ok, reason }. "sent" = the caller included signature headers.
-  const checkSignature = (req) => {
-    const secret = String(process.env.FABRIC_SKYTEX_SIGNING_SECRET || "").trim();
-    const sig = String(req.get("x-skytex-signature") || "").trim().replace(/^sha256=/i, "").toLowerCase();
-    const ts = String(req.get("x-skytex-timestamp") || "").trim();
-    const sent = Boolean(sig || ts);
-    if (!sent) return { sent, ok: false, reason: "missing signature headers" };
-    if (!secret) return { sent, ok: false, reason: "signing secret not configured on Skyrina side" };
-    if (!sig || !ts) return { sent, ok: false, reason: "both X-Skytex-Signature and X-Skytex-Timestamp are required" };
-    if (!/^\d{9,11}$/.test(ts) || Math.abs(Date.now() / 1000 - Number(ts)) > SIGNATURE_TOLERANCE_S) {
-      return { sent, ok: false, reason: "timestamp invalid or older than 5 minutes" };
-    }
-    if (!Buffer.isBuffer(req.rawBody)) return { sent, ok: false, reason: "raw body not available (server.js must set req.rawBody)" };
-    const expected = crypto.createHmac("sha256", secret).update(`${ts}.`).update(req.rawBody).digest("hex");
-    return sameKey(sig, expected) ? { sent, ok: true } : { sent, ok: false, reason: "signature does not match" };
-  };
-
-  // Log rejected calls (without secrets) so attempts show up in CloudWatch.
-  const logRejected = (req, status, reason) =>
-    console.warn(`[skytex-webhook] rejected ${status}: ${reason} (ip=${viewerIp(req) || "unknown"})`);
-
-  app.post(`${BASE}/skytex/transfers`, withClient(async (req, res, client) => {
-    // Only through CloudFront (which adds X-Origin-Verify), never straight to API Gateway.
-    const originSecret = String(process.env.FABRIC_ORIGIN_VERIFY || "").trim();
-    if (originSecret && !sameKey(String(req.get("x-origin-verify") || ""), originSecret)) {
-      logRejected(req, 403, "missing or wrong X-Origin-Verify");
-      return res.status(403).json({ success: false, code: "forbidden", error: "Use the published URL." });
-    }
-
-    // Only Skytex's own IPs, when the list is configured.
-    const ips = allowedSkytexIps();
-    if (ips.length) {
-      const ip = viewerIp(req);
-      if (!ip || !ips.includes(ip)) {
-        logRejected(req, 403, "IP not in FABRIC_SKYTEX_ALLOWED_IPS");
-        return res.status(403).json({ success: false, code: "forbidden", error: "Caller not allowed." });
-      }
-    }
-
-    const key = webhookKey();
-    const signingConfigured = Boolean(String(process.env.FABRIC_SKYTEX_SIGNING_SECRET || "").trim());
-    if (!key && !signingConfigured) {
-      return res.status(503).json({ success: false, code: "not_configured", error: "Webhook not configured on Skyrina side (FABRIC_SKYTEX_WEBHOOK_KEY or FABRIC_SKYTEX_SIGNING_SECRET)." });
-    }
-
-    // Signature first: required, or checked whenever Skytex sends one.
-    const sig = checkSignature(req);
-    if (signatureRequired() || sig.sent) {
-      if (!sig.ok) {
-        logRejected(req, 401, sig.reason);
-        return res.status(401).json({ success: false, code: "unauthorized", error: `Invalid request signature: ${sig.reason}.` });
-      }
-    } else {
-      // Transition period: unsigned calls still authenticate with the API key.
-      const sent = String(req.get("x-api-key") || "").trim() || String(req.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
-      if (!key || !sent || !sameKey(sent, key)) {
-        logRejected(req, 401, "invalid or missing API key");
-        return res.status(401).json({ success: false, code: "unauthorized", error: "Invalid or missing API key." });
-      }
-    }
-
-    const body = req.body;
-    if (!body || typeof body !== "object") return res.status(400).json({ success: false, code: "invalid_payload", error: "Body must be JSON." });
-    const topId = findTransferId(body);
-    const event = String(body.event || body.type || "transfer").slice(0, 40);
-
-    // Whole transfer cancelled in Skytex: { "transfer_id": "...", "event": "transfer_cancelled" }
-    // Rolls of that transfer that have not arrived are cancelled; rolls already
-    // received are kept and reported. Sending it again is harmless (idempotent).
-    if (/^(transfer_?)?cancel(led|ed)?$/i.test(event)) {
-      if (!topId) return res.status(400).json({ success: false, code: "invalid_payload", error: "transfer_id is required." });
-      await client.query("BEGIN");
-      const known = (await client.query(`SELECT 1 FROM fabric_skytex_transfers WHERE transfer_id = $1`, [topId])).rows.length > 0;
-      const rs = await client.query(
-        `SELECT id, roll_no, status, location_id FROM fabric_rolls WHERE transfer_id = $1 AND status <> 'cancelled' FOR UPDATE`, [topId]
-      );
-      const out = { transfer_id: topId, event: "transfer_cancelled", found: known || rs.rows.length > 0, cancelled: [], warnings: [] };
-      for (const g of rs.rows) {
-        if (["requested", "assigned"].includes(g.status)) {
-          await client.query(
-            `UPDATE fabric_rolls SET status = 'cancelled', box_id = NULL, location_id = NULL, container_id = NULL, updated_at = now() WHERE id = $1`,
-            [g.id]
-          );
-          await logMove(client, { rollId: g.id, type: "cancelled", from: g.location_id, reference: `Transferencia ${topId}`, reason: "Transferencia cancelada por Skytex" });
-          out.cancelled.push(g.roll_no);
-        } else {
-          out.warnings.push({ roll_no: g.roll_no, warning: `transfer cancelled but roll already ${g.status} at Skyrina; kept` });
-        }
-      }
-      if (!out.found) out.warnings.push({ warning: "unknown transfer_id; nothing to cancel" });
-      await client.query(
-        `INSERT INTO fabric_skytex_transfers (transfer_id, event, roll_count, payload, last_result)
-         VALUES ($1, 'transfer_cancelled', 0, $2, $3)
-         ON CONFLICT (transfer_id) DO UPDATE
-           SET event = 'transfer_cancelled', payload = EXCLUDED.payload, last_result = EXCLUDED.last_result,
-               last_received_at = now(), times_received = fabric_skytex_transfers.times_received + 1`,
-        [topId, JSON.stringify(body), JSON.stringify(out)]
-      );
-      await client.query("COMMIT");
-      return res.json({ success: true, ...out });
-    }
-
-    const rows = extractArray(body);
-    if (!rows.length) {
-      return res.status(400).json({ success: false, code: "invalid_payload",
-        error: "No rolls found (expected an array in \"data\"). To cancel a whole transfer send event \"transfer_cancelled\"." });
-    }
-
-    // Group by transfer_id (top level, or per roll)
-    const groups = new Map();
-    const skipped = [];
-    rows.forEach((raw, index) => {
-      const tid = topId || findTransferId(raw);
-      if (!tid) return skipped.push({ index, reason: "missing transfer_id" });
-      const r = normalizeRoll(raw);
-      if (!r.roll_no) return skipped.push({ index, reason: "missing roll number (Rollo de tela / roll_no)" });
-      if (!groups.has(tid)) groups.set(tid, []);
-      groups.get(tid).push({ r, raw, index });
-    });
-    if (!groups.size) {
-      const status = skipped.every((x) => x.reason === "missing transfer_id") ? 400 : 422;
-      return res.status(status).json({
-        success: false, code: status === 400 ? "invalid_payload" : "no_valid_rolls",
-        error: status === 400 ? "transfer_id is required." : "No valid rolls in the payload.", skipped,
-      });
-    }
-
-    const results = [];
-    await client.query("BEGIN");
-    for (const [tid, items] of groups) {
-      const out = { transfer_id: tid, received: items.length, created: 0, updated: 0, linked: 0, cancelled: [], warnings: [] };
-      const keys = [];
-      const seen = new Set();
-      for (const { r, raw, index } of items) {
-        const k = rollKeyOf(r);
-        if (seen.has(k)) { out.warnings.push({ index, roll_no: r.roll_no, warning: "duplicated in this payload; last one kept" }); }
-        seen.add(k);
-        keys.push(k);
-        const vals = FIELD_KEYS.map((f) => r[f]);
-        const rawJson = JSON.stringify(raw);
-
-        const existing = (await client.query(`SELECT id, status FROM fabric_rolls WHERE skytex_key = $1 FOR UPDATE`, [k])).rows[0];
-        if (existing) {
-          const sets = FIELD_KEYS.map((f, i) => `${f} = COALESCE($${i + 4}, ${f})`).join(", ");
-          await client.query(
-            `UPDATE fabric_rolls
-                SET ${sets}, raw = $2, transfer_id = $3, source = 'skytex',
-                    status = CASE WHEN status = 'cancelled' THEN 'requested' ELSE status END,
-                    requested_at = CASE WHEN status = 'cancelled' THEN now() ELSE requested_at END,
-                    updated_at = now()
-              WHERE id = $1`,
-            [existing.id, rawJson, tid, ...vals]
-          );
-          if (existing.status === "cancelled") {
-            await logMove(client, { rollId: existing.id, type: "requested", reference: `Transferencia ${tid}`, reason: "Reenviado por Skytex" });
+  const start = useCallback(async () => {
+    setErr(null);
+    try {
+      const detector = new window.BarcodeDetector({ formats: ["qr_code", "code_128", "code_39"] });
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } } });
+      streamRef.current = stream;
+      setOn(true);
+      for (let i = 0; i < 20 && !videoRef.current; i++) await new Promise((r) => setTimeout(r, 25));
+      const video = videoRef.current;
+      if (!video) return;
+      video.srcObject = stream;
+      await video.play();
+      const tick = async () => {
+        if (!streamRef.current) return;
+        try {
+          const codes = await detector.detect(video);
+          const text = String(codes?.[0]?.rawValue || "").trim();
+          const now = Date.now();
+          if (text && (text !== lastRef.current.text || now - lastRef.current.at > 2500)) {
+            lastRef.current = { text, at: now };
+            onScan(text);
           }
-          out.updated++;
-          continue;
-        }
-        // Scanned on arrival before Skytex sent its data → link it.
-        const scanned = (await client.query(
-          `SELECT id FROM fabric_rolls WHERE source = 'scan' AND UPPER(roll_no) = UPPER($1) LIMIT 1 FOR UPDATE`, [r.roll_no]
-        )).rows[0];
-        if (scanned) {
-          const sets = FIELD_KEYS.map((f, i) => `${f} = COALESCE($${i + 5}, ${f})`).join(", ");
-          await client.query(
-            `UPDATE fabric_rolls SET skytex_key = $2, ${sets}, source = 'skytex', raw = $3, transfer_id = $4, updated_at = now()
-              WHERE id = $1`,
-            [scanned.id, k, rawJson, tid, ...vals]
-          );
-          out.linked++;
-          continue;
-        }
-        const cols = ["skytex_key", ...FIELD_KEYS, "raw", "transfer_id"];
-        const ins = await client.query(
-          `INSERT INTO fabric_rolls (${cols.join(",")}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(",")}) RETURNING id`,
-          [k, ...vals, rawJson, tid]
+        } catch { /* no code in frame */ }
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      rafRef.current = requestAnimationFrame(tick);
+    } catch (e) {
+      setErr(e.message || "No se pudo abrir la cámara");
+      stop();
+    }
+  }, [onScan, stop]);
+
+  if (!supported) return null;
+  return (
+    <>
+      <Button variant={on ? "danger" : "secondary"} size={large ? "lg" : "md"} icon={on ? CameraOff : Camera} onClick={() => (on ? stop() : start())}>
+        {on ? "Cerrar cámara" : "Cámara"}
+      </Button>
+      {on && (
+        <div className="w-full mt-2">
+          <div className="relative w-full max-w-sm mx-auto rounded-2xl overflow-hidden bg-black">
+            <video ref={videoRef} playsInline muted className="w-full h-auto block" />
+            <div className="pointer-events-none absolute inset-8 border-2 border-white/80 rounded-xl" />
+          </div>
+        </div>
+      )}
+      {err && <p className="text-xs text-red-600 w-full">{err}</p>}
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Location picker
+// ---------------------------------------------------------------------------
+// `containers` is the /containers response: divisions (A–E) with their spots;
+// each spot carries the container parked on it (box_id, box_code). The value
+// and onChange are the CONTAINER id (box_id).
+export function LocationPicker({ containers, value, onChange, showFree = true, allowEmpty = false, emptyLabel = "Elegir contenedor…", className = "" }) {
+  return (
+    <select
+      value={value || ""}
+      onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)}
+      className={cx(inputCls, "pr-8", className)}
+      aria-label="Contenedor"
+    >
+      <option value="" disabled={!allowEmpty}>{emptyLabel}</option>
+      {containers.map((c) => {
+        const spots = (c.locations || [])
+          .filter((l) => l.box_code)
+          .sort((a, b) => a.box_code.localeCompare(b.box_code, "es", { numeric: true }));
+        if (!spots.length) return null;
+        return (
+          <optgroup key={c.id} label={`División ${c.code}${c.name ? ` — ${c.name}` : ""}`}>
+            {spots.map((l) => {
+              const used = Number(l.reserved || 0) + Number(l.stored || 0);
+              const free = l.capacity != null ? Math.max(0, l.capacity - used) : null;
+              return (
+                <option key={l.id} value={l.box_id} disabled={free === 0}>
+                  {l.box_code} · {l.code}
+                  {showFree ? (free != null ? ` — ${free} libre(s)` : ` — ${used} rollo(s)`) : ""}
+                </option>
+              );
+            })}
+          </optgroup>
         );
-        await logMove(client, { rollId: ins.rows[0].id, type: "requested", reference: `Transferencia ${tid}`, reason: "Recibido de Skytex" });
-        out.created++;
-      }
+      })}
+    </select>
+  );
+}
 
-      // Correction: rolls of this transfer missing from the resend
-      const gone = await client.query(
-        `SELECT id, roll_no, status, location_id FROM fabric_rolls
-          WHERE transfer_id = $1 AND NOT (skytex_key = ANY($2::text[])) AND status <> 'cancelled' FOR UPDATE`,
-        [tid, keys]
-      );
-      for (const g of gone.rows) {
-        if (["requested", "assigned"].includes(g.status)) {
-          await client.query(
-            `UPDATE fabric_rolls SET status = 'cancelled', box_id = NULL, location_id = NULL, container_id = NULL, updated_at = now() WHERE id = $1`,
-            [g.id]
-          );
-          await logMove(client, { rollId: g.id, type: "cancelled", from: g.location_id, reference: `Transferencia ${tid}`, reason: "Ya no viene en el reenvío de Skytex" });
-          out.cancelled.push(g.roll_no);
-        } else {
-          out.warnings.push({ roll_no: g.roll_no, warning: `not in the resend but already ${g.status} at Skyrina; kept` });
-        }
-      }
-
-      const t = await client.query(
-        `INSERT INTO fabric_skytex_transfers (transfer_id, event, roll_count, payload, last_result)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (transfer_id) DO UPDATE
-           SET event = EXCLUDED.event, roll_count = EXCLUDED.roll_count, payload = EXCLUDED.payload,
-               last_result = EXCLUDED.last_result, last_received_at = now(),
-               times_received = fabric_skytex_transfers.times_received + 1
-         RETURNING times_received`,
-        [tid, event, items.length, JSON.stringify(body), JSON.stringify(out)]
-      );
-      out.resend = t.rows[0].times_received > 1;
-      results.push(out);
-    }
-    await client.query("COMMIT");
-    const one = results.length === 1 ? results[0] : null;
-    res.json({ success: true, ...(one || { transfers: results }), skipped });
-  }));
-
-  // Body errors (invalid JSON, too large) happen in the server's JSON parser
-  // before the route: answer them in JSON too, so Skytex can read the reason.
-  app.use(`${BASE}/skytex/transfers`, (err, req, res, next) => {
-    if (!err) return next();
-    if (err.type === "entity.parse.failed") {
-      return res.status(400).json({ success: false, code: "invalid_payload", error: "Body is not valid JSON." });
-    }
-    if (err.type === "entity.too.large") {
-      return res.status(413).json({ success: false, code: "payload_too_large", error: "Payload too large (max 5 MB per request). Please contact Skyrina." });
-    }
-    return next(err);
-  });
-
-  // Transfers pushed by Skytex, newest first, with how their rolls are doing.
-  //   GET /skytex/transfers?days=90
-  app.get(`${BASE}/skytex/transfers`, authenticateToken, withClient(async (req, res, client) => {
-    const days = Math.max(1, Math.min(3650, parseInt(req.query.days, 10) || 90));
-    const { rows } = await client.query(
-      `SELECT t.transfer_id, t.event, t.first_received_at, t.last_received_at, t.times_received, t.roll_count,
-              t.last_result,
-              COUNT(r.id)::int AS rolls,
-              COUNT(r.id) FILTER (WHERE r.status = 'requested')::int AS en_skytex,
-              COUNT(r.id) FILTER (WHERE r.status = 'assigned')::int AS reserved,
-              COUNT(r.id) FILTER (WHERE r.status IN ('arrived','temporary','in_stock','at_inspection','returned'))::int AS received,
-              COUNT(r.id) FILTER (WHERE r.status = 'cancelled')::int AS cancelled,
-              COALESCE(SUM(r.yards) FILTER (WHERE r.status <> 'cancelled'), 0) AS yards,
-              to_char(MIN(r.arrival_date) FILTER (WHERE r.status IN ('requested','assigned')), 'YYYY-MM-DD') AS next_delivery,
-              COUNT(r.id) FILTER (WHERE r.status IN ('requested','assigned') AND r.arrival_date + ${TRANSIT_DAYS} < CURRENT_DATE)::int AS overdue,
-              string_agg(DISTINCT r.po_number, ', ') AS po_numbers
-         FROM fabric_skytex_transfers t
-         LEFT JOIN fabric_rolls r ON r.transfer_id = t.transfer_id
-        WHERE t.last_received_at >= now() - make_interval(days => $1)
-           OR EXISTS (SELECT 1 FROM fabric_rolls p WHERE p.transfer_id = t.transfer_id AND p.status IN ('requested','assigned'))
-        GROUP BY t.transfer_id
-        ORDER BY t.last_received_at DESC
-        LIMIT 500`,
-      [days]
-    );
-    res.json({
-      success: true, days,
-      transfers: rows.map((x) => ({ ...x, yards: Number(x.yards), warnings: (x.last_result?.warnings || []).length })),
+// ---------------------------------------------------------------------------
+// Roll table: sortable, sticky header, checkbox selection, row click opens
+// the roll drawer (or a custom onRowClick).
+// ---------------------------------------------------------------------------
+export function RollTable({
+  rows, columns, selected, onToggle, onToggleAll, empty, rowClass,
+  onRowClick, maxHeight = "65vh", loading = false, defaultSort = null, canSelect,
+}) {
+  const openRoll = useRollDrawer();
+  const [sort, setSort] = useState(defaultSort); // { key, dir }
+  const sorted = useMemo(() => {
+    if (!sort) return rows;
+    const col = columns.find((c) => c.key === sort.key);
+    const get = col?.sortValue || ((r) => r[sort.key]);
+    const out = [...rows].sort((a, b) => {
+      const va = get(a), vb = get(b);
+      if (va == null && vb == null) return 0;
+      if (va == null) return 1;
+      if (vb == null) return -1;
+      const na = Number(va), nb = Number(vb);
+      const cmp = !Number.isNaN(na) && !Number.isNaN(nb) && va !== "" && vb !== ""
+        ? na - nb
+        : String(va).localeCompare(String(vb), "es", { numeric: true });
+      return sort.dir === "asc" ? cmp : -cmp;
     });
-  }));
+    return out;
+  }, [rows, sort, columns]);
 
-  // The rolls of one transfer (every status, including cancelled).
-  app.get(`${BASE}/skytex/transfers/:id/rolls`, authenticateToken, withClient(async (req, res, client) => {
-    const t = await client.query(`SELECT transfer_id, event, last_result FROM fabric_skytex_transfers WHERE transfer_id = $1`, [req.params.id]);
-    if (!t.rows.length) return fail(res, 404, "Transferencia no encontrada.");
-    const { rows } = await client.query(
-      `${ROLL_SELECT} WHERE r.transfer_id = $1 ORDER BY r.po_number NULLS LAST, r.roll_no`, [req.params.id]
-    );
-    res.json({ success: true, transfer: t.rows[0], rolls: rows });
-  }));
+  const selectable = canSelect ? sorted.filter(canSelect) : sorted;
+  const allOn = selectable.length > 0 && selectable.every((r) => selected?.has(r.id));
+  const someOn = !allOn && selectable.some((r) => selected?.has(r.id));
+  const click = onRowClick || openRoll;
 
-  // ======================================================================
-  //  ROLLS
-  // ======================================================================
+  const toggleSort = (c) => {
+    if (c.sortable === false || !c.label) return;
+    setSort((s) => (!s || s.key !== c.key ? { key: c.key, dir: "asc" } : s.dir === "asc" ? { key: c.key, dir: "desc" } : null));
+  };
 
-  // GET /rolls?status=in_stock,assigned&q=&containerId=&locationId=&minDays=&inspection=rejected
-  app.get(`${BASE}/rolls`, authenticateToken, withClient(async (req, res, client) => {
-    const params = [];
-    const where = [];
-    const statuses = String(req.query.status || "").split(",").map((s) => s.trim()).filter(Boolean);
-    if (statuses.length) { params.push(statuses); where.push(`r.status = ANY($${params.length}::text[])`); }
-    if (req.query.containerId) { params.push(req.query.containerId); where.push(`r.container_id = $${params.length}`); }
-    if (req.query.locationId) { params.push(req.query.locationId); where.push(`r.location_id = $${params.length}`); }
-    if (req.query.box) {
-      params.push(normBox(req.query.box));
-      where.push(`UPPER(b.code) = $${params.length}`);
-    }
-    if (req.query.inspection) { params.push(req.query.inspection); where.push(`r.inspection_result = $${params.length}`); }
-    if (req.query.minDays) {
-      params.push(Number(req.query.minDays) || 0);
-      where.push(`r.received_at IS NOT NULL AND r.received_at <= now() - ($${params.length} || ' days')::interval`);
-    }
-    if (str(req.query.q)) {
-      params.push(`%${String(req.query.q).trim()}%`);
-      const p = `$${params.length}`;
-      where.push(`(r.roll_no ILIKE ${p} OR r.po_number ILIKE ${p} OR r.supplier ILIKE ${p} OR r.color ILIKE ${p}
-                   OR r.lot ILIKE ${p} OR r.fabric_name ILIKE ${p} OR r.customer ILIKE ${p} OR r.item_sku_code ILIKE ${p}
-                   OR b.code ILIKE ${p} OR l.code ILIKE ${p})`);
-    }
-    const limit = Math.min(5000, Math.max(1, parseInt(req.query.limit, 10) || 1500));
-    const { rows } = await client.query(
-      `${ROLL_SELECT} ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-       ORDER BY r.updated_at DESC, r.id DESC LIMIT ${limit}`,
-      params
-    );
-    res.json({ success: true, rolls: rows, agingDays: AGING_DAYS });
-  }));
+  if (loading) return <SkeletonRows cols={Math.min(columns.length, 7)} />;
+  if (!rows.length) return typeof empty === "string" || !empty ? <EmptyState title={empty || "Sin rollos"} /> : empty;
 
-  app.get(`${BASE}/rolls/:id/history`, authenticateToken, withClient(async (req, res, client) => {
-    const { rows } = await client.query(
-      `SELECT m.*,
-              NULLIF(concat_ws(' · ', m.from_box_code, lf.code), '') AS from_location,
-              NULLIF(concat_ws(' · ', m.to_box_code, lt.code), '') AS to_location,
-              u.full_name AS user_name
-         FROM fabric_roll_movements m
-         LEFT JOIN fabric_locations lf ON lf.id = m.from_location_id
-         LEFT JOIN fabric_locations lt ON lt.id = m.to_location_id
-         LEFT JOIN users u ON u.id = m.user_id
-        WHERE m.roll_id = $1 ORDER BY m.created_at DESC, m.id DESC`,
-      [req.params.id]
-    );
-    res.json({ success: true, history: rows });
-  }));
+  return (
+    <div className="overflow-auto" style={{ maxHeight }}>
+      <table className="w-full text-sm whitespace-nowrap">
+        <thead className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur">
+          <tr className="text-left text-xs text-slate-500 border-b border-slate-200">
+            {selected && (
+              <th className="pl-4 pr-2 py-2.5 w-8">
+                <input
+                  type="checkbox"
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  checked={allOn}
+                  ref={(el) => { if (el) el.indeterminate = someOn; }}
+                  onChange={() => onToggleAll(!allOn, selectable.map((r) => r.id))}
+                  aria-label="Seleccionar todos"
+                />
+              </th>
+            )}
+            {columns.map((c) => {
+              const active = sort?.key === c.key;
+              const Icon = active ? (sort.dir === "asc" ? ChevronUp : ChevronDown) : ChevronsUpDown;
+              return (
+                <th key={c.key} className={cx("px-3 py-2.5 font-medium", c.align === "right" && "text-right")}>
+                  {c.label && c.sortable !== false ? (
+                    <button onClick={() => toggleSort(c)} className={cx("inline-flex items-center gap-1 hover:text-slate-800", active && "text-slate-900")}>
+                      {c.label}<Icon className={cx("w-3 h-3", !active && "opacity-30")} />
+                    </button>
+                  ) : c.label}
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100">
+          {sorted.map((r) => {
+            const sel = selected?.has(r.id);
+            const can = !canSelect || canSelect(r);
+            return (
+              <tr
+                key={r.id}
+                onClick={click ? () => click(r) : undefined}
+                className={cx("group cursor-pointer", sel ? "bg-indigo-50/70" : "hover:bg-slate-50", rowClass && rowClass(r))}
+              >
+                {selected && (
+                  <td className="pl-4 pr-2 py-2.5" onClick={(e) => e.stopPropagation()}>
+                    <input
+                      type="checkbox"
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 disabled:opacity-30"
+                      checked={!!sel}
+                      disabled={!can}
+                      onChange={() => onToggle(r.id)}
+                      aria-label={`Seleccionar ${r.roll_no}`}
+                    />
+                  </td>
+                )}
+                {columns.map((c) => (
+                  <td key={c.key} className={cx("px-3 py-2.5 text-slate-700", c.align === "right" && "text-right fab-tnum", c.mono && "font-mono text-slate-900", c.className)}>
+                    {c.render ? c.render(r) : r[c.key] ?? <span className="text-slate-300">—</span>}
+                  </td>
+                ))}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
-  // Cancel requests that have not arrived yet. Body: { ids }
-  app.post(`${BASE}/rolls/cancel`, authenticateToken, withClient(async (req, res, client) => {
-    const ids = idList(req.body?.ids);
-    if (!ids.length) return fail(res, 400, "Seleccione al menos un rollo.");
-    await client.query("BEGIN");
-    const { rows } = await client.query(
-      `UPDATE fabric_rolls SET status = 'cancelled', updated_at = now()
-        WHERE id = ANY($1::bigint[]) AND status IN ('requested','assigned')
-        RETURNING id, location_id`,
-      [ids]
-    );
-    for (const r of rows) await logMove(client, { rollId: r.id, type: "cancelled", from: r.location_id, userId: req.user?.id });
-    await client.query("COMMIT");
-    res.json({ success: true, cancelled: rows.length, skipped: ids.length - rows.length });
-  }));
+export function useSelection() {
+  const [sel, setSel] = useState(() => new Set());
+  const toggle = useCallback((id) => setSel((p) => { const n = new Set(p); n.has(id) ? n.delete(id) : n.add(id); return n; }), []);
+  const setAll = useCallback((ids, on) => setSel((p) => { const n = new Set(p); ids.forEach((id) => (on ? n.add(id) : n.delete(id))); return n; }), []);
+  const clear = useCallback(() => setSel(new Set()), []);
+  return { sel, toggle, setAll, clear };
+}
 
-  // ======================================================================
-  //  CONTAINERS (F01…F80) — shared helpers
-  // ======================================================================
-  // A container (fabric_boxes) is parked on at most one spot and a spot holds
-  // at most one container. Rolls belong to the container (fabric_rolls.box_id);
-  // fabric_rolls.location_id / container_id are kept equal to the container's
-  // current spot / division so filters and reports keep working.
+// Days-in-stock cell with an aging warning.
+export function DaysCell({ days, limit = 30 }) {
+  if (days == null) return <span className="text-slate-300">—</span>;
+  const over = days >= limit;
+  return (
+    <span className={cx("inline-flex items-center gap-1 fab-tnum", over ? "text-red-600 font-semibold" : days >= limit * 0.7 ? "text-amber-600" : "text-slate-600")}>
+      {over && <Clock className="w-3.5 h-3.5" />}{days}
+    </span>
+  );
+}
+// ---------------------------------------------------------------------------
+// Scanning flow shared by Recepción and Ubicaciones:
+//   1. Lugar      scan the spot label (A01)
+//   2. Contenedor scan the container that is physically there (F33). If the
+//                 system has F33 somewhere else (or not at all) it asks to
+//                 register that F33 is now on A01; the container that was
+//                 registered on A01 stays «sin lugar» until it is scanned
+//                 where it really is.
+//   3. Rollos     each roll scanned goes into F33 (received or reserved,
+//                 depending on the endpoint).
+// Scanning another spot label at any time starts again at step 2.
+// ---------------------------------------------------------------------------
+const FLOW_EMPTY = { spot: null, box: null };
 
-  const BOX_SELECT = `
-    SELECT b.id, b.code, b.location_id, b.placed_at,
-           COALESCE(b.capacity, l.capacity) AS capacity,
-           l.code AS location_code, l.container_id, c.code AS division_code, c.code AS container_code,
-           (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS stored,
-           (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'assigned') AS reserved,
-           (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'at_inspection') AS inspection,
-           (SELECT COALESCE(SUM(r.yards),0) FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS yards
-      FROM fabric_boxes b
-      LEFT JOIN fabric_locations  l ON l.id = b.location_id
-      LEFT JOIN fabric_containers c ON c.id = l.container_id`;
+// locked: rolls are waiting to be saved in the current container → the spot and
+// container can't change until they are saved or the list is emptied.
+export function useScanFlow({ endpoint, storageKey, extra = {}, onRoll, onRollError, locked = 0 }) {
+  const [flow, setFlow] = useState(() => {
+    try { return JSON.parse(sessionStorage.getItem(storageKey)) || FLOW_EMPTY; } catch { return FLOW_EMPTY; }
+  });
+  const [prompt, setPrompt] = useState(null);
+  const [note, setNote] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const seq = useRef(0);
+  const ref = useRef({});
+  ref.current = { flow, extra, onRoll, onRollError, prompt, locked };
 
-  const boxInfo = async (client, id) =>
-    id ? (await client.query(`${BOX_SELECT} WHERE b.id = $1`, [id])).rows[0] || null : null;
+  useEffect(() => {
+    try { flow.spot ? sessionStorage.setItem(storageKey, JSON.stringify(flow)) : sessionStorage.removeItem(storageKey); } catch { /* */ }
+  }, [flow, storageKey]);
 
-  // Is there room for these rolls in the container? (excludeIds = the rolls being placed)
-  async function roomInBox(client, boxId, excludeIds = [], adding = 1) {
-    const { rows } = await client.query(
-      `SELECT b.id, b.code, COALESCE(b.capacity, l.capacity) AS capacity, b.location_id,
-              l.code AS location_code, l.container_id,
-              (SELECT COUNT(*)::int FROM fabric_rolls r
-                WHERE r.box_id = b.id AND r.status IN ('assigned','in_stock')
-                  AND NOT (r.id = ANY($2::bigint[]))) AS used
-         FROM fabric_boxes b LEFT JOIN fabric_locations l ON l.id = b.location_id
-        WHERE b.id = $1 AND b.is_active`,
-      [boxId, excludeIds]
-    );
-    const B = rows[0];
-    if (!B) return { error: "Contenedor no encontrado.", status: 404, code: "no_box" };
-    if (!B.location_id) {
-      return { error: `${B.code} no tiene lugar registrado. Escanee el lugar donde está y después ${B.code}.`, status: 409, code: "box_unplaced", B };
-    }
-    if (B.capacity != null && B.used + adding > B.capacity) {
-      const free = Math.max(0, B.capacity - B.used);
+  const step = !flow.spot ? 1 : !flow.box ? 2 : 3;
+  const say = useCallback((kind, text) => setNote({ kind, text, n: ++seq.current }), []);
+
+  const lockedSay = useCallback(() => {
+    beep("err"); vibrate([200, 100, 200]);
+    say("err", `Hay ${ref.current.locked} rollo(s) escaneados sin guardar. Guárdelos o vacíe la lista antes de cambiar de lugar o contenedor.`);
+  }, [say]);
+  const reset = useCallback(() => {
+    if (ref.current.locked) return lockedSay();
+    setFlow(FLOW_EMPTY); setPrompt(null); setNote(null);
+  }, [lockedSay]);
+  const rescanBox = useCallback(() => {
+    if (ref.current.locked) return lockedSay();
+    setFlow((f) => ({ ...f, box: null })); setPrompt(null); setNote(null);
+  }, [lockedSay]);
+  const setBox = useCallback((box) => setFlow((f) => (f.box && box && String(f.box.id) === String(box.id) ? { ...f, box: { ...f.box, ...box } } : f)), []);
+  // Manual choice (label can't be read): container + the spot it is on.
+  const choose = useCallback((spot, box) => {
+    setFlow({ spot, box }); setPrompt(null);
+    say("ok", `Contenedor ${box.code} en ${spot.code}. Ahora escanee los rollos.`);
+  }, [say]);
+
+  // Register that container p.code is on the current spot (moving it here if
+  // it was registered somewhere else), then go on to the rolls.
+  const placeRef = useRef(null);
+  placeRef.current = async (p) => {
+    const f = ref.current.flow;
+    if (!p || !f.spot) return;
+    setBusy(true);
+    try {
+      const d = await post("/boxes/place", { pairs: [{ locationId: f.spot.id, boxCode: p.code }], displace: true });
+      const same = (b) => b && String(b.code || "").toUpperCase() === p.code.toUpperCase();
+      let box = (d.boxes || []).find(same);
+      if (!box) {
+        // The reply did not include the container: ask the server what this code is now.
+        const r = await post(endpoint, { raw: p.code, expect: "box" });
+        if (r.kind === "box" && same(r.box)) box = r.box;
+      }
+      if (!box?.id || String(box.location_id) !== String(f.spot.id)) {
+        throw new Error(
+          `El servidor no registró ${p.code} en ${f.spot.code}. Verifique que fabric-warehouse.js en el servidor sea la versión nueva ` +
+          "(con la tabla fabric_boxes) y que el servidor se haya reiniciado."
+        );
+      }
+      setFlow({ spot: { ...f.spot, box_id: box.id, box_code: box.code }, box });
+      setPrompt(null);
+      beep("ok"); vibrate(60);
+      say("ok", `${p.from ? `${p.code} ahora está en ${f.spot.code}` : `${p.code} colocado en ${f.spot.code}`}.${p.displaced ? ` ${p.displaced} quedó sin lugar hasta que lo escanee donde está.` : ""} Escanee los rollos.`);
+      notifyChange();
+    } catch (e) {
+      setPrompt(null); // otherwise the prompt hides the error
+      beep("err"); vibrate([200, 100, 200]);
+      say("err", e.message);
+    } finally { setBusy(false); }
+  };
+
+  const scan = useCallback(async (raw) => {
+    const { flow: f, extra: x, onRoll: ok, onRollError: bad } = ref.current;
+    const st = !f.spot ? 1 : !f.box ? 2 : 3;
+    setBusy(true);
+    try {
+      const d = await post(endpoint, { ...x, raw, boxId: st === 3 ? f.box.id : undefined, expect: st === 2 ? "box" : undefined });
+
+      if ((d.kind === "location" || d.kind === "box" || d.kind === "unknown_box") && ref.current.locked) {
+        // Same container scanned again is harmless; anything else would mix lists.
+        if (d.kind === "box" && f.box && String(d.box.id) === String(f.box.id)) return;
+        lockedSay();
+        return;
+      }
+
+      if (d.kind === "location") {
+        const L = d.location;
+        beep("ok"); vibrate(60);
+        setFlow({ spot: L, box: null }); setPrompt(null);
+        say("ok", `Lugar ${L.code}. Ahora escanee el contenedor que está aquí${L.box_code ? ` (registrado: ${L.box_code})` : ""}.`);
+        return;
+      }
+
+      if (d.kind === "invalid_box") {
+        beep("err"); vibrate([200, 100, 200]);
+        say("err", d.error || `${d.code} no es uno de los contenedores registrados.`);
+        return;
+      }
+
+      if (d.kind === "box" || d.kind === "unknown_box") {
+        const B = d.kind === "box" ? d.box : { code: d.code };
+        if (!f.spot) {
+          beep("err"); vibrate([200, 100, 200]);
+          say("err", `Escanee primero el lugar donde está ${B.code} (por ejemplo A01).`);
+          return;
+        }
+        if (B.id && String(B.location_id) === String(f.spot.id)) {
+          beep("ok"); vibrate(60);
+          setFlow({ spot: f.spot, box: B }); setPrompt(null);
+          say("ok", `Contenedor ${B.code} en ${f.spot.code}. Ahora escanee los rollos.`);
+          return;
+        }
+        const p = {
+          code: B.code,
+          isNew: !B.id,
+          from: B.location_code || null,
+          rolls: Number(B.stored || 0) + Number(B.reserved || 0),
+          displaced: f.spot.box_code && f.spot.box_code.toUpperCase() !== B.code.toUpperCase() ? f.spot.box_code : null,
+        };
+        // A free, empty container on an empty spot: nothing moves, just place it.
+        if (B.id && !p.from && !p.displaced && !p.rolls) {
+          await placeRef.current(p);
+          return;
+        }
+        beep("dup"); vibrate([80, 60, 80]);
+        setPrompt(p);
+        setNote(null);
+        return;
+      }
+
+      setPrompt(null);
+      ok?.(d, raw);
+    } catch (e) {
+      if (st < 3) {
+        beep("err"); vibrate([200, 100, 200]);
+        say("err", e.data?.code === "no_box"
+          ? st === 1 ? "Ese código no es un lugar. Escanee primero la etiqueta del lugar (A01)." : "Ese código no es un contenedor. Escanee la etiqueta del contenedor (F01)."
+          : e.message);
+        return;
+      }
+      bad?.(e, raw);
+    } finally { setBusy(false); }
+  }, [endpoint, say, lockedSay]);
+
+  // «Sí, está aquí»: register that the scanned container is on the current spot.
+  const confirmPrompt = useCallback(() => placeRef.current(ref.current.prompt), []);
+
+  const cancelPrompt = useCallback(() => {
+    const { flow: f, prompt: p } = ref.current;
+    setPrompt(null);
+    say("warn", `No se cambió nada. Escanee el contenedor que está en ${f.spot?.code || "el lugar"}${p?.displaced ? ` (${p.displaced})` : ""}.`);
+  }, [say]);
+
+  return { flow, step, prompt, note, busy, scan, confirmPrompt, cancelPrompt, reset, rescanBox, setBox, choose, say };
+}
+
+// Turns a spot of the /containers response into the { spot, box } pair used by choose().
+export function pickFromContainers(containers, boxId) {
+  for (const d of containers || []) {
+    const l = (d.locations || []).find((x) => String(x.box_id) === String(boxId));
+    if (l) {
       return {
-        error: free ? `${B.code} solo tiene espacio para ${free} rollo(s).` : `${B.code} está lleno (${B.used}/${B.capacity} rollos). Escanee otro contenedor.`,
-        status: 409, code: "location_full", B,
+        spot: { id: l.id, code: l.code, container_code: d.code, division_code: d.code, box_id: l.box_id, box_code: l.box_code },
+        box: { id: l.box_id, code: l.box_code, location_id: l.id, location_code: l.code, division_code: d.code, container_code: d.code,
+          capacity: l.capacity, stored: l.stored, reserved: l.reserved, yards: l.yards },
       };
     }
-    return { B };
   }
-
-  // Old clients send a spot (locationId); new ones send the container (boxId).
-  async function boxIdFrom(client, body) {
-    const boxId = parseInt(body?.boxId, 10);
-    if (boxId) return boxId;
-    const locationId = parseInt(body?.locationId, 10);
-    if (!locationId) return null;
-    const r = await client.query(`SELECT id FROM fabric_boxes WHERE location_id = $1 AND is_active`, [locationId]);
-    return r.rows[0]?.id || null;
-  }
-
-  // Reserve (requested/assigned) or relocate (in_stock) rolls into a container.
-  // Runs its own transaction. Throws { status } errors.
-  async function assignRolls(client, { ids, boxId, userId, inTx = false }) {
-    const room = await roomInBox(client, boxId, ids, ids.length);
-    if (room.error) throw Object.assign(new Error(room.error), { status: room.status, code: room.code });
-    const B = room.B;
-    if (!inTx) await client.query("BEGIN");
-    const { rows } = await client.query(
-      `UPDATE fabric_rolls r
-          SET box_id = $2, location_id = $3, container_id = $4,
-              status = CASE WHEN r.status = 'requested' THEN 'assigned' ELSE r.status END,
-              location_set_at = now(), updated_at = now()
-         FROM (SELECT id, location_id AS old_loc, box_id AS old_box, status AS old_status
-                 FROM fabric_rolls WHERE id = ANY($1::bigint[]) FOR UPDATE) prev
-        WHERE r.id = prev.id AND prev.old_status IN ('requested','assigned','in_stock')
-        RETURNING r.id, prev.old_loc, prev.old_status,
-                  (SELECT code FROM fabric_boxes WHERE id = prev.old_box) AS old_box_code`,
-      [ids, B.id, B.location_id, B.container_id]
-    );
-    for (const r of rows) {
-      await logMove(client, {
-        rollId: r.id,
-        type: r.old_status === "in_stock" ? "relocated" : "location_set",
-        from: r.old_loc, to: B.location_id, fromBox: r.old_box_code, toBox: B.code, userId,
-      });
-    }
-    if (!inTx) await client.query("COMMIT");
-    return { updated: rows.length, skipped: ids.length - rows.length, B };
-  }
-
-  // Set (or change) the container of rolls. Body: { ids, boxId } (or legacy { ids, locationId })
-  // requested/assigned rolls get reserved there; in_stock rolls are relocated.
-  app.post(`${BASE}/rolls/assign-location`, authenticateToken, withClient(async (req, res, client) => {
-    const ids = idList(req.body?.ids);
-    const boxId = await boxIdFrom(client, req.body);
-    if (!ids.length || !boxId) return fail(res, 400, "Seleccione rollos y un contenedor.");
-    const r = await assignRolls(client, { ids, boxId, userId: req.user?.id });
-    res.json({
-      success: true, updated: r.updated, skipped: r.skipped,
-      box: await boxInfo(client, boxId),
-      location: { id: r.B.location_id, code: r.B.location_code, box_id: r.B.id, box_code: r.B.code },
-    });
-  }));
-
-  // Move rolls between containers with the scanner (Ubicaciones › Mover rollos).
-  //   1. Scan the DESTINATION container (F12) — or its spot (A05).
-  //   2. Scan rolls: each one moves there right away (in_stock → relocated,
-  //      assigned → its reservation changes).
-  // Body: { raw, boxId? }  → { kind: "box", box } | { kind: "roll", roll, from, box, duplicate? }
-  // A container/spot scanned at any time becomes the new destination.
-  app.post(`${BASE}/rolls/move-scan`, authenticateToken, withClient(async (req, res, client) => {
-    const raw = String(req.body?.raw ?? "");
-    if (!cleanScan(raw)) return fail(res, 400, "No se pudo leer el código.");
-
-    // With a destination chosen, rolls are expected: roll A01 wins over spot A01.
-    const hit = await classifyScan(client, raw, null, !!parseInt(req.body?.boxId, 10));
-    if (hit?.kind === "invalid_box") return fail(res, 409, hit.error);
-    if (hit?.kind === "box" || hit?.kind === "location") {
-      const B = hit.kind === "box" ? hit.box : hit.location.box_id ? await boxInfo(client, hit.location.box_id) : null;
-      if (!B) return fail(res, 409, `El lugar ${hit.location.code} no tiene contenedor. Escanee el contenedor de destino.`);
-      if (!B.location_id) {
-        return fail(res, 409, `${B.code} no tiene lugar registrado. Regístrelo en «Con escáner» (lugar → contenedor) antes de meterle rollos.`);
-      }
-      return res.json({ success: true, kind: "box", box: B });
-    }
-
-    const boxId = parseInt(req.body?.boxId, 10);
-    if (!boxId) return fail(res, 400, "Escanee primero el contenedor de destino (F01) o su lugar (A01).", { code: "no_box" });
-
-    const f = await findScannedRoll(client, raw);
-    if (f.error) return fail(res, f.status || 400, f.error);
-    if (!f.rows.length) return fail(res, 404, `No existe el rollo ${f.scan.roll_no}.`);
-    const roll = f.rows.find((r) => ["in_stock", "assigned"].includes(r.status)) || f.rows[0];
-    if (String(roll.box_id) === String(boxId) && ["in_stock", "assigned"].includes(roll.status)) {
-      return res.json({ success: true, kind: "roll", duplicate: true, roll, box: await boxInfo(client, boxId) });
-    }
-    if (roll.status === "at_inspection") return fail(res, 409, `${roll.roll_no} está en inspección. Muévalo cuando regrese.`);
-    if (["arrived", "temporary"].includes(roll.status)) return fail(res, 409, `${roll.roll_no} aún no se guarda. Guárdelo en Recepción.`);
-    if (!["in_stock", "assigned"].includes(roll.status)) return fail(res, 409, `${roll.roll_no} no está en inventario (estado «${roll.status}»).`);
-
-    const from = { box_id: roll.box_id || null, box_code: roll.box_code || null, location_code: roll.location_code || null };
-    await assignRolls(client, { ids: [roll.id], boxId, userId: req.user?.id });
-    const fresh = await client.query(`${ROLL_SELECT} WHERE r.id = $1`, [roll.id]);
-    res.json({ success: true, kind: "roll", roll: fresh.rows[0], from, box: await boxInfo(client, boxId) });
-  }));
-
-  // ======================================================================
-  //  SCANNING: Lugar (A01) → Contenedor (F33) → Rollos
-  // ======================================================================
-
-  // Spot label → spot id. Accepts "A01", "a-01", division+code or a custom qr_code.
-  async function resolveLocation(client, text, norm) {
-    const { rows } = await client.query(
-      `SELECT l.id
-         FROM fabric_locations l
-         JOIN fabric_containers c ON c.id = l.container_id AND c.is_active
-        WHERE UPPER(l.qr_code) = UPPER($1)
-           OR regexp_replace(UPPER(l.code), '[^A-Z0-9]', '', 'g') = $2
-           OR regexp_replace(UPPER(c.code || l.code), '[^A-Z0-9]', '', 'g') = $2
-        ORDER BY (UPPER(l.qr_code) = UPPER($1)) DESC NULLS LAST, l.id
-        LIMIT 1`,
-      [text, norm]
-    );
-    return rows[0]?.id || null;
-  }
-
-  async function locationInfo(client, id) {
-    const { rows } = await client.query(
-      `SELECT l.id, l.code, l.container_id, c.code AS container_code, c.code AS division_code, c.name AS container_name,
-              b.id AS box_id, b.code AS box_code, COALESCE(b.capacity, l.capacity) AS capacity,
-              (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.location_id = l.id AND r.status = 'in_stock') AS stored,
-              (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.location_id = l.id AND r.status = 'assigned') AS reserved,
-              (SELECT COALESCE(SUM(r.yards),0) FROM fabric_rolls r WHERE r.location_id = l.id AND r.status = 'in_stock') AS yards
-         FROM fabric_locations l
-         JOIN fabric_containers c ON c.id = l.container_id
-         LEFT JOIN fabric_boxes b ON b.location_id = l.id AND b.is_active
-        WHERE l.id = $1`,
-      [id]
-    );
-    return rows[0] || null;
-  }
-
-  // What is this code? → { kind: "box", box } | { kind: "location", location }
-  //                     | { kind: "unknown_box", code } (only when expect = "box")
-  //                     | null (treat it as a roll barcode)
-  async function classifyCode(client, raw, expect) {
-    // A label printed with a custom QR text (fabric_locations.qr_code) wins.
-    const whole = cleanScan(raw);
-    if (whole && whole.length <= 120) {
-      const q = await client.query(`SELECT id FROM fabric_locations WHERE UPPER(qr_code) = UPPER($1) LIMIT 1`, [whole]);
-      if (q.rows.length) return { kind: "location", location: await locationInfo(client, q.rows[0].id) };
-    }
-    const cands = labelCandidates(raw, expect);
-    for (const c of cands) {
-      const text = c.code;
-      const norm = text.toUpperCase().replace(/[^A-Z0-9]/g, "");
-      if (!norm || /^\d{6,}$/.test(norm)) continue; // long numbers are roll barcodes
-      const code = normBox(text);
-      if (c.kind !== "spot") {
-        const b = await client.query(
-          `SELECT id FROM fabric_boxes
-            WHERE is_active AND (UPPER(code) = $1 OR regexp_replace(UPPER(code), '[^A-Z0-9]', '', 'g') = $2)
-            LIMIT 1`,
-          [code, norm]
-        );
-        if (b.rows.length) return { kind: "box", box: await boxInfo(client, b.rows[0].id) };
-      }
-      if (c.kind !== "box") {
-        const loc = await resolveLocation(client, text, norm);
-        if (loc) return { kind: "location", location: await locationInfo(client, loc) };
-      }
-    }
-    if (expect === "box") {
-      const c = cands.find((x) => /^[A-Z]{1,4}\d{1,4}$/.test(normBox(x.code) || ""));
-      if (c) {
-        const code = normBox(c.code);
-        return { kind: "invalid_box", code, error: `${code} no es uno de los ${BOX_COUNT} contenedores (${BOX_CATALOG.first}–${BOX_CATALOG.last}).` };
-      }
-    }
-    return null;
-  }
-
-  // A plain code like «A01» can be a spot label (division A, spot 01) and also a
-  // roll number: some suppliers (Sabrina) number rolls A01, A02… When the screen
-  // is waiting for rolls (preferRoll), an existing roll with that number wins
-  // over the spot. Labels that say what they are — QR with JSON/URL keys, the
-  // spot's own qr_code text, a container code (F01…) — are always labels.
-  // → the label (box / location / invalid_box), or null = read it as a roll.
-  async function classifyScan(client, raw, expect, preferRoll) {
-    const hit = await classifyCode(client, raw, expect);
-    if (!hit || !preferRoll || hit.kind !== "location") return hit;
-    if (labelCandidates(raw, expect).some((c) => c.kind)) return hit;
-    const whole = cleanScan(raw);
-    const q = await client.query(`SELECT 1 FROM fabric_locations WHERE UPPER(qr_code) = UPPER($1) LIMIT 1`, [whole]);
-    if (q.rows.length) return hit;
-    const f = await findScannedRoll(client, raw);
-    return !f.error && f.rows.length ? null : hit;
-  }
-
-  // Scanner test: what did the PDA send and what does the system understand?
-  // Nothing is saved. Body: { raw, expect? }
-  app.post(`${BASE}/scan-test`, authenticateToken, withClient(async (req, res, client) => {
-    const raw = String(req.body?.raw ?? "");
-    const hit = await classifyCode(client, raw, req.body?.expect);
-    let roll = null;
-    if (!hit) {
-      const f = await findScannedRoll(client, raw);
-      roll = f.error ? { error: f.error } : { roll_no: f.scan.roll_no, found: f.rows.length, status: f.rows[0]?.status || null };
-    }
-    res.json({
-      success: true,
-      cleaned: cleanScan(raw),
-      candidates: labelCandidates(raw, req.body?.expect).map((c) => c.code),
-      kind: hit?.kind || (roll && !roll.error ? "roll" : "unknown"),
-      box: hit?.box ? { code: hit.box.code, location_code: hit.box.location_code } : null,
-      location: hit?.location ? { code: hit.location.code, box_code: hit.location.box_code } : null,
-      invalid: hit?.kind === "invalid_box" ? hit.error : null,
-      roll,
-    });
-  }));
-
-  // Finds the roll behind a scanned barcode. → { scan, rows } | { error }
-  async function findScannedRoll(client, raw, statusSql = `r.status <> 'cancelled'`) {
-    const scan = parseRollScan(raw);
-    if (!scan) return { error: "No se pudo leer el código del rollo.", status: 400 };
-    const params = [scan.roll_no.toUpperCase()];
-    let extra = "";
-    if (scan.supplier_code) { params.push(scan.supplier_code.toUpperCase()); extra = ` AND (UPPER(r.supplier_code) = $2 OR r.source = 'scan')`; }
-    const found = await client.query(
-      `${ROLL_SELECT} WHERE UPPER(r.roll_no) = $1${extra} AND ${statusSql} ORDER BY r.id DESC`,
-      params
-    );
-    return { scan, rows: found.rows };
-  }
-
-  // Receive one scanned roll into the active container. Returns { status, body }.
-  async function receiveRoll(client, { raw, boxId, allowUnrequested, userId, inTx = false }) {
-    const f = await findScannedRoll(client, raw);
-    if (f.error) return { status: f.status, body: { success: false, error: f.error } };
-    const { scan } = f;
-    if (!boxId) {
-      return { status: 409, body: { success: false, code: "no_box", error: "Escanee primero el lugar (A01) y después el contenedor (F01)." } };
-    }
-
-    // Not requested from Skytex: register it right here if allowed.
-    if (!f.rows.length) {
-      if (!allowUnrequested) {
-        return { status: 404, body: { success: false, code: "not_requested", rollNo: scan.roll_no,
-          error: `El rollo ${scan.roll_no} no fue solicitado a Skytex.` } };
-      }
-      const room = await roomInBox(client, boxId);
-      if (room.error) return { status: room.status, body: { success: false, code: room.code, error: room.error } };
-      if (!inTx) await client.query("BEGIN");
-      const ins = await client.query(
-        `INSERT INTO fabric_rolls (skytex_key, roll_no, supplier_code, raw, status, source, box_id, container_id, location_id,
-                                   received_at, received_by, requested_by, location_set_at)
-         VALUES ($1, $2, $3, $4, 'in_stock', 'scan', $5, $6, $7, now(), $8, $8, now())
-         ON CONFLICT (skytex_key) DO UPDATE
-           SET status = 'in_stock', box_id = EXCLUDED.box_id, container_id = EXCLUDED.container_id,
-               location_id = EXCLUDED.location_id, received_at = now(), received_by = EXCLUDED.received_by, updated_at = now()
-         RETURNING id`,
-        [`SCAN|${scan.roll_no.toUpperCase()}`, scan.roll_no, scan.supplier_code, JSON.stringify({ scanned: scan.raw }),
-         room.B.id, room.B.container_id, room.B.location_id, userId ?? null]
-      );
-      await logMove(client, { rollId: ins.rows[0].id, type: "received", to: room.B.location_id, toBox: room.B.code, reason: "Sin solicitud a Skytex", userId });
-      if (!inTx) await client.query("COMMIT");
-      const fresh = await client.query(`${ROLL_SELECT} WHERE r.id = $1`, [ins.rows[0].id]);
-      return { status: 200, body: { success: true, duplicate: false, unrequested: true, roll: fresh.rows[0] } };
-    }
-
-    // arrived / temporary: already scanned at the dock (Recepción step 1) → stored here.
-    const pending = f.rows.filter((r) => ["requested", "assigned", "arrived", "temporary"].includes(r.status));
-    if (!pending.length) {
-      const r = f.rows[0];
-      const where = r.box_code ? ` en ${r.box_code}${r.location_code ? ` (${r.location_code})` : ""}` : r.location_code ? ` en ${r.location_code}` : "";
-      return { status: 200, body: { success: true, duplicate: true, roll: r,
-        message: r.status === "in_stock" ? `Este rollo ya está guardado${where}.` : `El rollo ya está en estado «${r.status}».` } };
-    }
-    if (pending.length > 1) {
-      return { status: 409, body: { success: false, error: `Hay ${pending.length} rollos ${scan.roll_no} de distintos proveedores. Escanee el código completo.` } };
-    }
-    const roll = pending[0];
-    const room = await roomInBox(client, boxId, [roll.id]);
-    if (room.error) return { status: room.status, body: { success: false, code: room.code, error: room.error } };
-
-    if (!inTx) await client.query("BEGIN");
-    await client.query(
-      `UPDATE fabric_rolls
-          SET status = 'in_stock', box_id = $2, location_id = $3, container_id = $4,
-              received_at = now(), received_by = $5, updated_at = now()
-        WHERE id = $1`,
-      [roll.id, room.B.id, room.B.location_id, room.B.container_id, userId ?? null]
-    );
-    const moved = !!(roll.box_id && String(roll.box_id) !== String(room.B.id));
-    await logMove(client, {
-      rollId: roll.id, type: "received",
-      from: moved ? roll.location_id : null, fromBox: moved ? roll.box_code : null,
-      to: room.B.location_id, toBox: room.B.code, reference: roll.po_number, userId,
-    });
-    if (!inTx) await client.query("COMMIT");
-    const fresh = await client.query(`${ROLL_SELECT} WHERE r.id = $1`, [roll.id]);
-    return { status: 200, body: { success: true, duplicate: false, roll: fresh.rows[0], movedFromAssigned: moved, reservedIn: moved ? roll.box_code : null } };
-  }
-
-  // Reserve one scanned (requested) roll in the active container.
-  async function reserveRoll(client, { raw, boxId, userId, inTx = false }) {
-    const f = await findScannedRoll(client, raw);
-    if (f.error) return { status: f.status, body: { success: false, error: f.error } };
-    if (!boxId) {
-      return { status: 409, body: { success: false, code: "no_box", error: "Escanee primero el lugar (A01) y después el contenedor (F01)." } };
-    }
-    if (!f.rows.length) {
-      return { status: 404, body: { success: false, code: "not_requested", rollNo: f.scan.roll_no,
-        error: `El rollo ${f.scan.roll_no} no ha sido solicitado a Skytex.` } };
-    }
-    const pending = f.rows.filter((r) => ["requested", "assigned"].includes(r.status));
-    if (!pending.length) {
-      const r = f.rows[0];
-      return { status: 200, body: { success: true, duplicate: true, roll: r,
-        message: r.status === "in_stock"
-          ? `${r.roll_no} ya llegó y está guardado en ${r.box_code || r.location_code || "—"}.`
-          : `El rollo ya está en estado «${r.status}».` } };
-    }
-    if (pending.length > 1) {
-      return { status: 409, body: { success: false, error: `Hay ${pending.length} rollos ${f.scan.roll_no} de distintos proveedores. Escanee el código completo.` } };
-    }
-    const roll = pending[0];
-    if (roll.status === "assigned" && String(roll.box_id) === String(boxId)) {
-      return { status: 200, body: { success: true, duplicate: true, roll, message: `${roll.roll_no} ya está reservado en ${roll.box_code}.` } };
-    }
-    let r;
-    try {
-      r = await assignRolls(client, { ids: [roll.id], boxId, userId, inTx });
-    } catch (e) {
-      if (!e.status) throw e;
-      return { status: e.status, body: { success: false, code: e.code, error: e.message } };
-    }
-    if (!r.updated) return { status: 409, body: { success: false, error: "El rollo cambió de estado. Actualice e intente de nuevo." } };
-    const fresh = await client.query(`${ROLL_SELECT} WHERE r.id = $1`, [roll.id]);
-    return { status: 200, body: { success: true, duplicate: false, roll: fresh.rows[0], changedFrom: roll.status === "assigned" ? roll.box_code : null } };
-  }
-
-  // One endpoint for every label the PDA reads.
-  //   Body: { raw, boxId?, expect?, allowUnrequested?, check? }
-  //   • spot label (A01)      → { kind: "location", location }
-  //   • container label (F33) → { kind: "box", box }   (unknown code + expect "box" → { kind: "unknown_box", code })
-  //   • roll barcode          → roll received into boxId → { kind: "roll", roll, box }
-  //     With check: true nothing is saved: the roll is validated exactly as it
-  //     would be saved (same code, rolled back) so the PDA can build a list and
-  //     save it with /scan-batch.
-  // /reserve-scan is the same, but a roll is RESERVED in boxId (before arrival).
-  const MAX_BATCH = 40;
-  const runRoll = (client, mode, { raw, boxId, allowUnrequested, userId, inTx }) =>
-    mode === "reserve"
-      ? reserveRoll(client, { raw, boxId, userId, inTx })
-      : receiveRoll(client, { raw, boxId, allowUnrequested, userId, inTx });
-
-  const scanHandler = (mode) => withClient(async (req, res, client) => {
-    const raw = str(req.body?.raw);
-    if (!raw) return fail(res, 400, "Código vacío.");
-    // With a container chosen, rolls are expected: roll A01 wins over spot A01.
-    const hit = await classifyScan(client, raw, req.body?.expect, !!(req.body?.boxId || req.body?.locationId));
-    if (hit) return res.json({ success: true, ...hit });
-    const boxId = await boxIdFrom(client, req.body);
-    const args = { raw, boxId, allowUnrequested: req.body?.allowUnrequested === true, userId: req.user?.id };
-    let r;
-    if (req.body?.check === true) {
-      await client.query("BEGIN");
-      try { r = await runRoll(client, mode, { ...args, inTx: true }); }
-      finally { await client.query("ROLLBACK"); }
-      r.body.check = true;
-      // Already counted in this container (reserved/stored there)? Then saving it
-      // does not take extra space.
-      if (r.body.roll?.id) {
-        const before = await client.query(`SELECT box_id, status FROM fabric_rolls WHERE id = $1`, [r.body.roll.id]);
-        const b0 = before.rows[0];
-        r.body.takesSpace = !(b0 && String(b0.box_id) === String(boxId) && ["assigned", "in_stock"].includes(b0.status));
-      }
-    } else {
-      r = await runRoll(client, mode, args);
-      if (r.body.success && r.body.roll?.box_id) r.body.box = await boxInfo(client, r.body.roll.box_id);
-    }
-    res.status(r.status).json({ kind: "roll", ...r.body });
-  });
-  app.post(`${BASE}/scan`, authenticateToken, scanHandler("receive"));
-  app.post(`${BASE}/reserve-scan`, authenticateToken, scanHandler("reserve"));
-
-  // Save a list of scanned rolls (1–40) into one container, all together.
-  //   Body: { mode: "receive"|"reserve", boxId, rolls: [{ raw, allowUnrequested? }] }
-  //   All or nothing: if any roll fails, nothing is saved and every roll comes
-  //   back with its own result so the PDA can show which ones to fix.
-  //   Rolls that were already saved there count as duplicates, not errors.
-  app.post(`${BASE}/scan-batch`, authenticateToken, withClient(async (req, res, client) => {
-    const mode = req.body?.mode === "reserve" ? "reserve" : "receive";
-    const items = (Array.isArray(req.body?.rolls) ? req.body.rolls : [])
-      .map((x) => (typeof x === "string" ? { raw: x } : x))
-      .map((x) => ({ raw: str(x?.raw), allowUnrequested: x?.allowUnrequested === true }))
-      .filter((x) => x.raw);
-    if (!items.length) return fail(res, 400, "No hay rollos que guardar.");
-    if (items.length > MAX_BATCH) return fail(res, 400, `Máximo ${MAX_BATCH} rollos por guardado.`);
-    const boxId = await boxIdFrom(client, req.body);
-    if (!boxId) return fail(res, 400, "Escanee primero el lugar y el contenedor.");
-
-    await client.query("BEGIN");
-    const results = [];
-    const seen = new Set();
-    for (const it of items) {
-      const r = await runRoll(client, mode, { raw: it.raw, boxId, allowUnrequested: it.allowUnrequested, userId: req.user?.id, inTx: true });
-      const b = r.body;
-      const key = b.roll?.id;
-      const repeated = key && seen.has(String(key));
-      if (key) seen.add(String(key));
-      results.push({
-        raw: it.raw,
-        ok: !!b.success && !b.duplicate,
-        duplicate: !!b.duplicate || repeated,
-        error: b.success ? null : b.error,
-        code: b.code || null,
-        message: b.message || null,
-        roll: b.roll || null,
-      });
-    }
-    const failed = results.filter((x) => x.error);
-    if (failed.length) {
-      await client.query("ROLLBACK");
-      return res.status(409).json({
-        success: false,
-        error: `${failed.length} rollo(s) con problema. No se guardó ninguno: quítelos de la lista o corríjalos y vuelva a guardar.`,
-        results,
-      });
-    }
-    await client.query("COMMIT");
-    res.json({
-      success: true,
-      saved: results.filter((x) => x.ok).length,
-      duplicates: results.filter((x) => x.duplicate).length,
-      results,
-      box: await boxInfo(client, boxId),
-    });
-  }));
-
-  // Roll-only receive (kept for compatibility). Body: { raw, boxId | locationId, allowUnrequested? }
-  app.post(`${BASE}/scan-in`, authenticateToken, withClient(async (req, res, client) => {
-    const r = await receiveRoll(client, {
-      raw: req.body?.raw,
-      boxId: await boxIdFrom(client, req.body),
-      allowUnrequested: req.body?.allowUnrequested === true,
-      userId: req.user?.id,
-    });
-    res.status(r.status).json(r.body);
-  }));
-
-  // Rolls in one container (newest first) + its counters.
-  // ?include=inspection also lists its rolls that are out at inspection.
-  app.get(`${BASE}/boxes/:id/rolls`, authenticateToken, withClient(async (req, res, client) => {
-    const info = await boxInfo(client, req.params.id);
-    if (!info) return fail(res, 404, "Contenedor no encontrado.");
-    const statuses = req.query.include === "inspection" ? ["in_stock", "assigned", "at_inspection"] : ["in_stock", "assigned"];
-    const { rows } = await client.query(
-      `${ROLL_SELECT} WHERE r.box_id = $1 AND r.status = ANY($2::text[])
-       ORDER BY (r.status = 'in_stock') DESC, COALESCE(r.received_at, r.location_set_at) DESC NULLS LAST, r.id DESC`,
-      [req.params.id, statuses]
-    );
-    res.json({ success: true, box: info, rolls: rows, agingDays: AGING_DAYS });
-  }));
-
-  // Rolls stored on one spot (kept for compatibility).
-  app.get(`${BASE}/locations/:id/rolls`, authenticateToken, withClient(async (req, res, client) => {
-    const info = await locationInfo(client, req.params.id);
-    if (!info) return fail(res, 404, "Ubicación no encontrada.");
-    const { rows } = await client.query(
-      `${ROLL_SELECT} WHERE r.location_id = $1 AND r.status IN ('in_stock','assigned')
-       ORDER BY (r.status = 'in_stock') DESC, r.received_at DESC NULLS LAST, r.id DESC`,
-      [req.params.id]
-    );
-    res.json({ success: true, location: info, rolls: rows });
-  }));
-
-  // Undo a receipt scanned by mistake (only while still in stock).
-  app.post(`${BASE}/rolls/:id/undo-receive`, authenticateToken, withClient(async (req, res, client) => {
-    await client.query("BEGIN");
-    // Scanned at the dock first (arrived_at set) → back to «Asignar a contenedor»,
-    // out of the container. Otherwise → reserved in its container, as before.
-    const { rows } = await client.query(
-      `UPDATE fabric_rolls r
-          SET status       = CASE WHEN r.arrived_at IS NOT NULL THEN 'arrived' ELSE 'assigned' END,
-              box_id       = CASE WHEN r.arrived_at IS NOT NULL THEN NULL ELSE r.box_id END,
-              location_id  = CASE WHEN r.arrived_at IS NOT NULL THEN NULL ELSE r.location_id END,
-              container_id = CASE WHEN r.arrived_at IS NOT NULL THEN NULL ELSE r.container_id END,
-              received_at = NULL, received_by = NULL, updated_at = now()
-         FROM (SELECT id, location_id AS old_loc, box_id AS old_box FROM fabric_rolls WHERE id = $1 FOR UPDATE) prev
-        WHERE r.id = prev.id AND r.status = 'in_stock'
-        RETURNING r.id, r.status, prev.old_loc, (SELECT code FROM fabric_boxes WHERE id = prev.old_box) AS old_box_code`,
-      [req.params.id]
-    );
-    if (!rows.length) { await client.query("ROLLBACK"); return fail(res, 409, "Solo se puede deshacer un rollo que sigue en inventario."); }
-    await logMove(client, { rollId: rows[0].id, type: "receive_undone", from: rows[0].old_loc, fromBox: rows[0].old_box_code, userId: req.user?.id });
-    await client.query("COMMIT");
-    res.json({ success: true, status: rows[0].status });
-  }));
-
-  // Resolve a scanned code to a roll (used by the inspection send screen).
-  app.post(`${BASE}/lookup`, authenticateToken, withClient(async (req, res, client) => {
-    const scan = parseRollScan(req.body?.raw);
-    if (!scan) return fail(res, 400, "No se pudo leer el código.");
-    const params = [scan.roll_no.toUpperCase()];
-    let extra = "";
-    if (scan.supplier_code) { params.push(scan.supplier_code.toUpperCase()); extra = ` AND UPPER(r.supplier_code) = $2`; }
-    const { rows } = await client.query(
-      `${ROLL_SELECT} WHERE UPPER(r.roll_no) = $1${extra} AND r.status <> 'cancelled' ORDER BY r.id DESC`,
-      params
-    );
-    if (!rows.length) return fail(res, 404, `No existe el rollo ${scan.roll_no}.`);
-    res.json({ success: true, rolls: rows });
-  }));
-
-  // ======================================================================
-  //  RECEPCIÓN: 1 Escanear rollos → 2 Asignar a contenedor → 3 Lugar temporal
-  // ======================================================================
-  //   1  POST /reception/arrive        a roll that arrived (Skytex list or any roll)
-  //                                    → 'arrived'. Saved on every scan.
-  //   2  POST /rolls/put-away          selected 'arrived'/'temporary' rolls → one
-  //                                    container (spot + container scanned) → 'in_stock'
-  //   3  POST /rolls/to-temporary      no container with room: 'arrived' → 'temporary',
-  //                                    with a required reason and an optional place
-  //      POST /reception/identify      what is this code? (spot, container or roll); saves nothing
-  //      GET  /reception               everything the screen shows
-  const MAX_PUTAWAY = 500;
-
-  const arrivedMessage = (r) => ({
-    arrived: `${r.roll_no} ya se escaneó. Falta asignarlo a un contenedor.`,
-    temporary: `${r.roll_no} ya llegó y está en el lugar temporal${r.temp_place ? ` «${r.temp_place}»` : ""}.`,
-    in_stock: `${r.roll_no} ya está guardado en ${r.box_code || "—"}${r.location_code ? ` (${r.location_code})` : ""}.`,
-    at_inspection: `${r.roll_no} está en inspección.`,
-    returned: `${r.roll_no} fue devuelto al proveedor.`,
-  }[r.status] || `El rollo ${r.roll_no} está en estado «${r.status}».`);
-
-  // ?date=YYYY-MM-DD → the PDA's «today» for the scanned-today list.
-  app.get(`${BASE}/reception`, authenticateToken, withClient(async (req, res, client) => {
-    const day = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date || "") ? req.query.date : new Date().toISOString().slice(0, 10);
-    const expected = await client.query(
-      `${ROLL_SELECT} WHERE r.status IN ('requested','assigned') ORDER BY r.po_number NULLS LAST, r.roll_no LIMIT 3000`
-    );
-    const arrived = await client.query(
-      `${ROLL_SELECT} WHERE r.status = 'arrived' ORDER BY r.arrived_at DESC NULLS LAST, r.id DESC LIMIT 2000`
-    );
-    const temporary = await client.query(
-      `${ROLL_SELECT} WHERE r.status = 'temporary' ORDER BY r.temp_at NULLS LAST, r.id LIMIT 2000`
-    );
-    const today = await client.query(
-      `${ROLL_SELECT} WHERE r.arrived_at::date = $1::date AND r.status <> 'cancelled'
-        ORDER BY r.arrived_at DESC, r.id DESC LIMIT 2000`,
-      [day]
-    );
-    // Free room in the containers that are on a spot (the same count roomInBox uses).
-    const roomy = await client.query(
-      `SELECT * FROM (
-         SELECT b.id, b.code, l.code AS location_code,
-                GREATEST(COALESCE(b.capacity, l.capacity, 0)
-                  - (SELECT COUNT(*) FROM fabric_rolls r WHERE r.box_id = b.id AND r.status IN ('assigned','in_stock')), 0)::int AS free
-           FROM fabric_boxes b JOIN fabric_locations l ON l.id = b.location_id
-          WHERE b.is_active) x
-        ORDER BY x.free DESC, x.code`
-    );
-    const withRoom = roomy.rows.filter((b) => b.free > 0);
-    const places = await client.query(
-      `SELECT temp_place AS place FROM fabric_rolls
-        WHERE temp_place IS NOT NULL AND temp_at >= now() - interval '90 days'
-        GROUP BY temp_place ORDER BY MAX(temp_at) DESC LIMIT 8`
-    );
-    // Who sent the packing lists loaded lately (for the origin question and the
-    // filter of the «Lista general»).
-    const origins = await client.query(
-      `SELECT list_origin AS origin,
-              COUNT(*) FILTER (WHERE status IN ('requested','assigned'))::int AS pending,
-              MAX(list_loaded_at) AS last_loaded_at
-         FROM fabric_rolls
-        WHERE list_origin IS NOT NULL AND list_loaded_at >= now() - interval '365 days'
-        GROUP BY list_origin ORDER BY MAX(list_loaded_at) DESC LIMIT 20`
-    );
-    res.json({
-      success: true, date: day,
-      expected: expected.rows, arrived: arrived.rows, temporary: temporary.rows, today: today.rows,
-      origins: origins.rows,
-      space: {
-        placed: roomy.rows.length,
-        withRoom: withRoom.length,
-        free: withRoom.reduce((s, b) => s + b.free, 0),
-        boxes: withRoom.slice(0, 8),
-      },
-      places: places.rows.map((p) => p.place),
-      maxPutAway: MAX_PUTAWAY,
-    });
-  }));
-
-  // Step 1. Body: { raw, allowUnrequested? }
-  //   → { roll, unrequested?, reservedIn? } | { duplicate: true, roll, message }
-  //   → 404 code "not_requested" when the roll is not on the Skytex list
-  app.post(`${BASE}/reception/arrive`, authenticateToken, withClient(async (req, res, client) => {
-    const raw = str(req.body?.raw);
-    if (!raw) return fail(res, 400, "Código vacío.");
-    // Only rolls are scanned here: roll A01 on a list wins over spot A01.
-    const label = await classifyScan(client, raw, null, true);
-    if (label && (label.kind === "box" || label.kind === "location")) {
-      const what = label.kind === "box" ? `del contenedor ${label.box.code}` : `del lugar ${label.location.code}`;
-      const hint = label.kind === "location" && !labelCandidates(raw, null).some((c) => c.kind)
-        ? ` Si es un rollo con ese número, cargue primero su lista de empaque.` : "";
-      return fail(res, 409, `Esa es la etiqueta ${what}. Aquí solo se escanean rollos; el contenedor se elige en «Asignar a contenedor».${hint}`, { code: "label" });
-    }
-    const f = await findScannedRoll(client, raw);
-    if (f.error) return fail(res, f.status, f.error);
-    const { scan } = f;
-    const userId = req.user?.id ?? null;
-
-    // Not on the Skytex list.
-    if (!f.rows.length) {
-      if (req.body?.allowUnrequested !== true) {
-        return fail(res, 404, `El rollo ${scan.roll_no} no está en la lista de Skytex.`, { code: "not_requested", rollNo: scan.roll_no });
-      }
-      await client.query("BEGIN");
-      const ins = await client.query(
-        `INSERT INTO fabric_rolls (skytex_key, roll_no, supplier_code, raw, status, source, arrived_at, arrived_by, requested_by)
-         VALUES ($1, $2, $3, $4, 'arrived', 'scan', now(), $5, $5)
-         ON CONFLICT (skytex_key) DO UPDATE
-           SET status = 'arrived', box_id = NULL, container_id = NULL, location_id = NULL,
-               arrived_at = now(), arrived_by = EXCLUDED.arrived_by,
-               received_at = NULL, received_by = NULL, updated_at = now()
-         WHERE fabric_rolls.status = 'cancelled'
-         RETURNING id`,
-        [`SCAN|${scan.roll_no.toUpperCase()}`, scan.roll_no, scan.supplier_code, JSON.stringify({ scanned: scan.raw }), userId]
-      );
-      if (!ins.rows.length) {
-        await client.query("ROLLBACK");
-        return fail(res, 409, `El rollo ${scan.roll_no} ya está registrado. Actualice la pantalla.`);
-      }
-      await logMove(client, { rollId: ins.rows[0].id, type: "arrived", reason: "Sin solicitud a Skytex", userId });
-      await client.query("COMMIT");
-      const fresh = await client.query(`${ROLL_SELECT} WHERE r.id = $1`, [ins.rows[0].id]);
-      return res.json({ success: true, duplicate: false, unrequested: true, roll: fresh.rows[0] });
-    }
-
-    const open = f.rows.filter((r) => ["requested", "assigned"].includes(r.status));
-    if (!open.length) {
-      const r = f.rows[0];
-      return res.json({ success: true, duplicate: true, roll: r, message: arrivedMessage(r) });
-    }
-    if (open.length > 1) {
-      return fail(res, 409, `Hay ${open.length} rollos ${scan.roll_no} de distintos proveedores. Escanee el código completo.`);
-    }
-    const roll = open[0];
-    const reservedIn = roll.status === "assigned" ? roll.box_code || null : null;
-    await client.query("BEGIN");
-    // The roll leaves its reserved container (it is at the dock now); the code
-    // stays in planned_box_code as a hint for step 2.
-    const upd = await client.query(
-      `UPDATE fabric_rolls
-          SET status = 'arrived', arrived_at = now(), arrived_by = $2,
-              planned_box_code = COALESCE($3, planned_box_code),
-              box_id = NULL, location_id = NULL, container_id = NULL, updated_at = now()
-        WHERE id = $1 AND status IN ('requested','assigned')
-        RETURNING id`,
-      [roll.id, userId, reservedIn]
-    );
-    if (!upd.rows.length) {
-      await client.query("ROLLBACK");
-      return fail(res, 409, "El rollo cambió de estado. Actualice e intente de nuevo.");
-    }
-    await logMove(client, {
-      rollId: roll.id, type: "arrived", from: roll.location_id, fromBox: roll.box_code || null,
-      reference: roll.po_number, userId,
-    });
-    await client.query("COMMIT");
-    const fresh = await client.query(`${ROLL_SELECT} WHERE r.id = $1`, [roll.id]);
-    res.json({ success: true, duplicate: false, roll: fresh.rows[0], reservedIn });
-  }));
-
-  // Undo a step-1 scan made by mistake (only while it waits for a container).
-  // Skytex roll → back to the Skytex list; roll without request → removed (cancelled).
-  app.post(`${BASE}/rolls/:id/undo-arrival`, authenticateToken, withClient(async (req, res, client) => {
-    await client.query("BEGIN");
-    const { rows } = await client.query(
-      `UPDATE fabric_rolls
-          SET status = CASE WHEN source = 'scan' THEN 'cancelled' ELSE 'requested' END,
-              arrived_at = NULL, arrived_by = NULL, updated_at = now()
-        WHERE id = $1 AND status = 'arrived'
-        RETURNING id, status`,
-      [req.params.id]
-    );
-    if (!rows.length) {
-      await client.query("ROLLBACK");
-      return fail(res, 409, "Solo se puede deshacer un rollo que todavía espera contenedor.");
-    }
-    await logMove(client, { rollId: rows[0].id, type: "arrival_undone", userId: req.user?.id });
-    await client.query("COMMIT");
-    res.json({ success: true, status: rows[0].status });
-  }));
-
-  // What is this code? Saves nothing. Body: { raw, expect? }
-  //   → { kind: "location", location } | { kind: "box", box } | { kind: "invalid_box", error }
-  //   → { kind: "roll", rollNo, rolls }   (rolls: every match, any status)
-  app.post(`${BASE}/reception/identify`, authenticateToken, withClient(async (req, res, client) => {
-    const raw = str(req.body?.raw);
-    if (!raw) return fail(res, 400, "Código vacío.");
-    // expect "roll": container and spot are chosen, so roll A01 wins over spot A01.
-    const expect = req.body?.expect === "roll" ? undefined : req.body?.expect;
-    const label = await classifyScan(client, raw, expect, req.body?.expect === "roll");
-    if (label) return res.json({ success: true, ...label });
-    const f = await findScannedRoll(client, raw);
-    if (f.error) return fail(res, f.status, f.error);
-    res.json({ success: true, kind: "roll", rollNo: f.scan.roll_no, rolls: f.rows });
-  }));
-
-  // ======================================================================
-  //  UPLOAD: the roll list in an Excel / CSV file
-  // ======================================================================
-  // Body: { fileName, firstRow, rows: [[cell, …], …], dryRun }
-  //   The screen reads the file (xlsx, xls, csv) and sends its cells.
-  //   dryRun (default) → what would happen; nothing is saved.
-  //   dryRun false     → the rolls go on the «por llegar» list (status requested,
-  //                      the same list the Skytex transfers fill), so the normal
-  //                      scan in «Escanear rollos» checks them off.
-  // Per roll (matched by supplier code + roll number, like Skytex):
-  //   new        → added to the list
-  //   update     → already on the list: its data is updated with the file
-  //   rerequest  → was cancelled: back on the list
-  //   link       → was scanned without a request: gets the file's data
-  //   received   → already arrived / in stock: only empty fields are filled
-  // 422 code "missing_columns" { missing, found, headerRow } when a column is missing.
-  async function planImport(client, items, lock = false) {
-    const keys = items.map((it) => it.key);
-    const nos = [...new Set(items.map((it) => it.r.roll_no.toUpperCase()))];
-    const { rows } = await client.query(
-      `SELECT id, skytex_key, UPPER(roll_no) AS rn, UPPER(COALESCE(supplier_code, '')) AS sc, status, source
-         FROM fabric_rolls
-        WHERE skytex_key = ANY($1::text[]) OR (UPPER(roll_no) = ANY($2::text[]) AND status <> 'cancelled')
-        ORDER BY id${lock ? " FOR UPDATE" : ""}`,
-      [keys, nos]
-    );
-    const byKey = new Map(rows.map((x) => [x.skytex_key, x]));
-    const byNo = new Map();
-    for (const x of rows) if (x.status !== "cancelled") byNo.set(x.rn, [...(byNo.get(x.rn) || []), x]);
-    const used = new Set();
-    return items.map((it) => {
-      const sc = String(it.r.supplier_code || "").trim().toUpperCase();
-      const same = (byNo.get(it.r.roll_no.toUpperCase()) || []).filter((x) => !used.has(x.id));
-      let hit = byKey.get(it.key);
-      let action;
-      if (hit && hit.status !== "cancelled") {
-        action = hit.source === "scan" ? "link" : ["requested", "assigned"].includes(hit.status) ? "update" : "received";
-      } else if (same.some((x) => x.source === "scan")) {
-        hit = same.find((x) => x.source === "scan");
-        action = "link";
-      } else {
-        // The same roll registered with or without the supplier code.
-        const loose = same.filter((x) => x.source !== "scan" && (!x.sc || !sc || x.sc === sc));
-        if (loose.length === 1) {
-          hit = loose[0];
-          action = ["requested", "assigned"].includes(hit.status) ? "update" : "received";
-        } else if (hit) {
-          action = "rerequest";
-        } else {
-          action = "new";
-        }
-      }
-      if (hit) {
-        if (used.has(hit.id)) return { ...it, action: "duplicate" };
-        used.add(hit.id);
-      }
-      return { ...it, action, id: hit?.id ?? null, status: hit?.status ?? null };
-    });
-  }
-
-  // Who sent the packing list. «skytex» / «ray» are written the same way every
-  // time; any other name is kept as typed (max 60 characters).
-  const cleanOrigin = (v) => {
-    const t = String(v ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
-    if (!t) return null;
-    const k = t.toLowerCase().replace(/[^a-z0-9]/g, "");
-    if (k === "skytex") return "Skytex";
-    if (k === "ray" || k === "rayfabrics") return "Ray";
-    return t;
-  };
-
-  // Body: { fileName, firstRow, rows, dryRun, origin }. origin is required to save.
-  app.post(`${BASE}/reception/import`, authenticateToken, withClient(async (req, res, client) => {
-    const fileName = (str(req.body?.fileName) || "archivo").slice(0, 150);
-    const origin = cleanOrigin(req.body?.origin);
-    const sheet = readImportSheet(req.body?.rows, Math.max(1, parseInt(req.body?.firstRow, 10) || 1));
-    if (sheet.error) return fail(res, sheet.status, sheet.error, sheet.extra || {});
-    const dryRun = req.body?.dryRun !== false;
-    const userId = req.user?.id ?? null;
-    if (!dryRun && !origin) {
-      return fail(res, 400, "Indique de quién es la lista de empaque (Skytex, Ray u otro).", { code: "origin_required" });
-    }
-
-    if (!dryRun) await client.query("BEGIN");
-    const plan = await planImport(client, sheet.items, !dryRun);
-    const counts = { new: 0, update: 0, rerequest: 0, link: 0, received: 0, duplicate: 0 };
-    for (const p of plan) counts[p.action]++;
-
-    const summary = {
-      fileName,
-      origin,
-      headerRow: sheet.headerRow,
-      total: plan.length,
-      counts,
-      errors: sheet.errors.slice(0, 200),
-      errorCount: sheet.errors.length,
-      duplicates: [
-        ...sheet.duplicates,
-        ...plan.filter((p) => p.action === "duplicate").map((p) => ({ row: p.row, roll_no: p.r.roll_no, first: null })),
-      ].slice(0, 200),
-      extraColumns: sheet.extraColumns,
-      format: sheet.format,
-    };
-
-    if (dryRun) {
-      const byPo = new Map();
-      for (const p of plan) {
-        if (p.action === "duplicate") continue;
-        const k = p.r.po_number || "Sin PO";
-        const c = byPo.get(k) || { po: k, rolls: 0, yards: 0 };
-        c.rolls++; c.yards += Number(p.r.yards) || 0;
-        byPo.set(k, c);
-      }
-      return res.json({
-        success: true, dryRun: true, ...summary,
-        yards: plan.reduce((s, p) => s + (p.action === "duplicate" ? 0 : Number(p.r.yards) || 0), 0),
-        byPo: [...byPo.values()].sort((a, b) => b.rolls - a.rolls),
-        preview: plan.slice(0, 300).map((p) => ({
-          row: p.row, action: p.action, status: p.status,
-          roll_no: p.r.roll_no, po_number: p.r.po_number, supplier: p.r.supplier || origin,
-          supplier_code: p.r.supplier_code || origin,
-          fabric_name: p.r.fabric_name, color: p.r.color, lot: p.r.lot, yards: p.r.yards,
-        })),
-      });
-    }
-
-    const reason = `Lista de empaque de ${origin} · archivo «${fileName}»`;
-    const vals = (r) => FIELD_KEYS.map((k) => r[k]);
-    const sets = (start, fillOnly = false) => FIELD_KEYS
-      .map((k, i) => (fillOnly ? `${k} = COALESCE(${k}, $${start + i})` : `${k} = COALESCE($${start + i}, ${k})`))
-      .join(", ");
-    const saved = { new: 0, update: 0, rerequest: 0, link: 0, received: 0, skipped: 0 };
-    const ids = []; // every roll of the file, in file order (for printing its labels)
-
-    for (const p of plan) {
-      const { r, key } = p;
-      const rawJson = JSON.stringify({ ...p.raw, _archivo: fileName, _renglon: p.row, _origen: origin });
-      if (p.action === "duplicate") { saved.skipped++; continue; }
-      if (p.action === "new") {
-        const cols = ["skytex_key", ...FIELD_KEYS, "raw", "requested_by", "list_origin", "list_file"];
-        const ins = await client.query(
-          `INSERT INTO fabric_rolls (${cols.join(",")}, list_loaded_at)
-           VALUES (${cols.map((_, i) => `$${i + 1}`).join(",")}, now())
-           ON CONFLICT (skytex_key) DO NOTHING RETURNING id`,
-          [key, ...vals(r), rawJson, userId, origin, fileName]
-        );
-        if (!ins.rows.length) { saved.skipped++; continue; }
-        p.id = ins.rows[0].id;
-        await logMove(client, { rollId: ins.rows[0].id, type: "requested", reference: r.po_number, reason, userId });
-      } else if (p.action === "update") {
-        await client.query(
-          `UPDATE fabric_rolls SET ${sets(4)}, list_origin = $2, list_file = $3, list_loaded_at = now(), updated_at = now()
-            WHERE id = $1`,
-          [p.id, origin, fileName, ...vals(r)]
-        );
-      } else if (p.action === "rerequest") {
-        const upd = await client.query(
-          `UPDATE fabric_rolls
-              SET ${sets(6)}, raw = $2, status = 'requested', requested_by = $3, requested_at = now(),
-                  list_origin = $4, list_file = $5, list_loaded_at = now(),
-                  container_id = NULL, location_id = NULL, box_id = NULL, location_set_at = NULL, updated_at = now()
-            WHERE id = $1 AND status = 'cancelled' RETURNING id`,
-          [p.id, rawJson, userId, origin, fileName, ...vals(r)]
-        );
-        if (!upd.rows.length) { saved.skipped++; continue; }
-        await logMove(client, { rollId: p.id, type: "requested", reference: r.po_number, reason, userId });
-      } else if (p.action === "link") {
-        // Keeps its own key if another (cancelled) row already uses this one.
-        await client.query(
-          `UPDATE fabric_rolls
-              SET skytex_key = CASE WHEN EXISTS (SELECT 1 FROM fabric_rolls x WHERE x.skytex_key = $2 AND x.id <> $1)
-                                    THEN skytex_key ELSE $2 END,
-                  raw = $3, source = 'skytex', ${sets(6)},
-                  list_origin = $4, list_file = $5, list_loaded_at = now(), updated_at = now()
-            WHERE id = $1`,
-          [p.id, key, rawJson, origin, fileName, ...vals(r)]
-        );
-      } else if (p.action === "received") {
-        await client.query(
-          `UPDATE fabric_rolls SET ${sets(4, true)},
-                  list_origin = COALESCE(list_origin, $2), list_file = COALESCE(list_file, $3),
-                  list_loaded_at = COALESCE(list_loaded_at, now()), updated_at = now()
-            WHERE id = $1`,
-          [p.id, origin, fileName, ...vals(r)]
-        );
-      }
-      saved[p.action]++;
-      ids.push(p.id);
-    }
-    // Whoever the packing list belongs to is the supplier and supplier code of its
-    // rolls when the file does not bring them (fill-only: a code already on the
-    // roll, e.g. from a Skytex transfer, is kept so matching keeps working).
-    if (ids.length) {
-      await client.query(
-        `UPDATE fabric_rolls
-            SET supplier      = COALESCE(NULLIF(TRIM(supplier), ''), $2),
-                supplier_code = COALESCE(NULLIF(TRIM(supplier_code), ''), $3)
-          WHERE id = ANY($1::bigint[])`,
-        [ids, origin.slice(0, 150), origin.slice(0, 60)]
-      );
-    }
-    await client.query("COMMIT");
-    // The saved rolls with all their data, so the screen can print their labels.
-    const fresh = ids.length ? (await client.query(`${ROLL_SELECT} WHERE r.id = ANY($1::bigint[])`, [ids])).rows : [];
-    const order = new Map(ids.map((id, i) => [String(id), i]));
-    fresh.sort((a, b) => order.get(String(a.id)) - order.get(String(b.id)));
-    res.json({
-      success: true, dryRun: false, ...summary, saved,
-      onList: saved.new + saved.update + saved.rerequest,
-      rolls: fresh,
-    });
-  }));
-
-
-  // Step 2 (and from step 3). Body: { ids, boxId }. All or nothing.
-  app.post(`${BASE}/rolls/put-away`, authenticateToken, withClient(async (req, res, client) => {
-    const ids = idList(req.body?.ids);
-    const boxId = parseInt(req.body?.boxId, 10);
-    if (!ids.length) return fail(res, 400, "Seleccione al menos un rollo.");
-    if (ids.length > MAX_PUTAWAY) return fail(res, 400, `Máximo ${MAX_PUTAWAY} rollos por guardado.`);
-    if (!boxId) return fail(res, 400, "Escanee el lugar y después el contenedor.");
-    const userId = req.user?.id ?? null;
-
-    await client.query("BEGIN");
-    // Lock the container so two PDAs cannot fill the same free space.
-    await client.query(`SELECT id FROM fabric_boxes WHERE id = $1 FOR UPDATE`, [boxId]);
-    const cur = await client.query(
-      `SELECT id, status, po_number, temp_place FROM fabric_rolls WHERE id = ANY($1::bigint[]) FOR UPDATE`, [ids]
-    );
-    const ok = cur.rows.filter((r) => r.status === "arrived" || r.status === "temporary");
-    if (!ok.length) {
-      await client.query("ROLLBACK");
-      return fail(res, 409, "Ninguno de esos rollos espera contenedor. Actualice la lista.");
-    }
-    const room = await roomInBox(client, boxId, ok.map((r) => r.id), ok.length);
-    if (room.error) {
-      await client.query("ROLLBACK");
-      const free = room.B && room.B.capacity != null ? Math.max(0, room.B.capacity - room.B.used) : null;
-      return fail(res, room.status, room.error, { code: room.code, free });
-    }
-    const B = room.B;
-    await client.query(
-      `UPDATE fabric_rolls
-          SET status = 'in_stock', box_id = $2, location_id = $3, container_id = $4,
-              received_at = now(), received_by = $5, location_set_at = now(), updated_at = now()
-        WHERE id = ANY($1::bigint[])`,
-      [ok.map((r) => r.id), B.id, B.location_id, B.container_id, userId]
-    );
-    for (const r of ok) {
-      await logMove(client, {
-        rollId: r.id, type: "received", to: B.location_id, toBox: B.code, reference: r.po_number, userId,
-        reason: r.status === "temporary" ? `Desde el lugar temporal${r.temp_place ? ` «${r.temp_place}»` : ""}` : null,
-      });
-    }
-    await client.query("COMMIT");
-    res.json({ success: true, saved: ok.length, skipped: ids.length - ok.length, box: await boxInfo(client, B.id) });
-  }));
-
-  // Step 3. Body: { ids, reason, place? }
-  app.post(`${BASE}/rolls/to-temporary`, authenticateToken, withClient(async (req, res, client) => {
-    const ids = idList(req.body?.ids);
-    const reason = str(req.body?.reason);
-    const place = str(req.body?.place);
-    if (!ids.length) return fail(res, 400, "Seleccione al menos un rollo.");
-    if (!reason || reason.length < 3) return fail(res, 400, "Escriba por qué los rollos van al lugar temporal.");
-    if (reason.length > 500) return fail(res, 400, "El motivo es demasiado largo (máximo 500 caracteres).");
-    if (place && place.length > 120) return fail(res, 400, "El nombre del lugar es demasiado largo (máximo 120 caracteres).");
-    await client.query("BEGIN");
-    const { rows } = await client.query(
-      `UPDATE fabric_rolls
-          SET status = 'temporary', temp_reason = $2, temp_place = $3, temp_at = now(), temp_by = $4, updated_at = now()
-        WHERE id = ANY($1::bigint[]) AND status = 'arrived'
-        RETURNING id`,
-      [ids, reason, place, req.user?.id ?? null]
-    );
-    for (const r of rows) {
-      await logMove(client, { rollId: r.id, type: "temporary", reference: place, reason, userId: req.user?.id });
-    }
-    await client.query("COMMIT");
-    res.json({ success: true, moved: rows.length, skipped: ids.length - rows.length });
-  }));
-
-  // ======================================================================
-  //  CONTAINERS + LOCATIONS
-  // ======================================================================
-
-  app.get(`${BASE}/containers`, authenticateToken, withClient(async (req, res, client) => {
-    const { rows } = await client.query(`
-      SELECT c.*,
-             COALESCE((
-               SELECT json_agg(json_build_object(
-                        'id', l.id, 'code', l.code, 'capacity', COALESCE(b.capacity, l.capacity),
-                        'box_id', b.id, 'box_code', b.code,
-                        'reserved', s.reserved, 'stored', s.stored, 'inspection', s.inspection,
-                        'yards', s.yards, 'meters', s.meters,
-                        'aged', s.aged, 'oldest_days', s.oldest_days,
-                        'main_fabric', s.main_fabric, 'fabrics', s.fabrics)
-                      ORDER BY l.sort_order, l.code)
-                 FROM fabric_locations l
-                 LEFT JOIN fabric_boxes b ON b.location_id = l.id AND b.is_active
-                 CROSS JOIN LATERAL (
-                   SELECT COUNT(*) FILTER (WHERE r.status = 'assigned')::int      AS reserved,
-                          COUNT(*) FILTER (WHERE r.status = 'in_stock')::int      AS stored,
-                          COUNT(*) FILTER (WHERE r.status = 'at_inspection')::int AS inspection,
-                          COALESCE(SUM(r.yards)  FILTER (WHERE r.status = 'in_stock'), 0) AS yards,
-                          COALESCE(SUM(r.meters) FILTER (WHERE r.status = 'in_stock'), 0) AS meters,
-                          COUNT(*) FILTER (WHERE r.status = 'in_stock' AND r.received_at <= now() - make_interval(days => $1))::int AS aged,
-                          MAX(FLOOR(EXTRACT(EPOCH FROM (now() - r.received_at)) / 86400))
-                            FILTER (WHERE r.status = 'in_stock')::int AS oldest_days,
-                          mode() WITHIN GROUP (ORDER BY r.fabric_name)
-                            FILTER (WHERE r.status IN ('in_stock','assigned','at_inspection')) AS main_fabric,
-                          COUNT(DISTINCT r.fabric_name)
-                            FILTER (WHERE r.status IN ('in_stock','assigned','at_inspection'))::int AS fabrics
-                     FROM fabric_rolls r WHERE r.location_id = l.id
-                 ) s
-                WHERE l.container_id = c.id
-             ), '[]'::json) AS locations
-        FROM fabric_containers c
-       WHERE c.is_active = TRUE
-       ORDER BY c.code`, [AGING_DAYS]);
-    // Containers that are not on any spot right now (moved, waiting to be scanned).
-    const unplaced = await client.query(`${BOX_SELECT} WHERE b.is_active AND b.location_id IS NULL ORDER BY b.code`);
-    res.json({
-      success: true, containers: rows, unplacedBoxes: unplaced.rows, boxCatalog: BOX_CATALOG,
-      agingDays: AGING_DAYS, spotsPerDivision: SPOTS_PER_DIVISION, boxCapacity: BOX_CAPACITY,
-    });
-  }));
-
-  // Body: { code, name?, notes?, locations?: ["A-01", ...] | count?, prefix?, capacity? }
-  app.post(`${BASE}/containers`, authenticateToken, withClient(async (req, res, client) => {
-    const code = str(req.body?.code);
-    if (!code) return fail(res, 400, "Escriba el código del contenedor.");
-    await client.query("BEGIN");
-    const ins = await client.query(
-      `INSERT INTO fabric_containers (code, name, notes) VALUES ($1,$2,$3)
-       ON CONFLICT (code) DO UPDATE SET is_active = TRUE, name = COALESCE(EXCLUDED.name, fabric_containers.name)
-       RETURNING *`,
-      [code.toUpperCase(), str(req.body?.name), str(req.body?.notes)]
-    );
-    const added = await addLocations(client, ins.rows[0].id, req.body || {});
-    await client.query("COMMIT");
-    res.json({ success: true, container: ins.rows[0], locationsAdded: added });
-  }));
-
-  // Set how many spots a division has: exactly A01…A14 (count = 14).
-  //   Body: { count, dryRun?, capacity?, releaseEmpty = true }
-  //   • missing spots (A01…A14) are created
-  //   • spots outside that range (A15…A30, or odd codes) are removed when they
-  //     hold no rolls. An EMPTY container on one of them is taken off the spot
-  //     (it becomes free, «sin lugar»). A spot whose container holds rolls
-  //     blocks the change: nothing changes and the reply lists it ("blocked"),
-  //     because those rolls must be moved physically first.
-  //   dryRun: only returns what would change.
-  app.post(`${BASE}/containers/:id/spots`, authenticateToken, withClient(async (req, res, client) => {
-    const count = parseInt(req.body?.count, 10);
-    if (!(count >= 1 && count <= 99)) return fail(res, 400, "El número de lugares debe estar entre 1 y 99.");
-    const div = (await client.query(`SELECT id, code FROM fabric_containers WHERE id = $1 AND is_active`, [req.params.id])).rows[0];
-    if (!div) return fail(res, 404, "División no encontrada.");
-    const prefix = String(div.code).toUpperCase();
-    const target = Array.from({ length: count }, (_, i) => `${prefix}${String(i + 1).padStart(2, "0")}`);
-    const { rows: spots } = await client.query(
-      `SELECT l.id, l.code, l.capacity, b.code AS box_code,
-              (SELECT COUNT(*)::int FROM fabric_rolls r
-                WHERE r.location_id = l.id AND r.status IN ('assigned','in_stock','at_inspection')) AS rolls
-         FROM fabric_locations l
-         LEFT JOIN fabric_boxes b ON b.location_id = l.id AND b.is_active
-        WHERE l.container_id = $1
-        ORDER BY l.code`,
-      [div.id]
-    );
-    const key = (c) => normBox(c);
-    const have = new Set(spots.map((x) => key(x.code)));
-    const add = target.filter((c) => !have.has(c));
-    const removeRows = spots.filter((x) => !target.includes(key(x.code)));
-    const releaseEmpty = req.body?.releaseEmpty !== false;
-    const blocked = removeRows.filter((x) => x.rolls > 0 || (x.box_code && !releaseEmpty))
-      .map((x) => ({ code: x.code, box_code: x.box_code, rolls: x.rolls }));
-    const release = removeRows.filter((x) => x.box_code && x.rolls === 0 && releaseEmpty).map((x) => x.box_code);
-    const summary = {
-      division: div.code, count, current: spots.length,
-      add, remove: removeRows.map((x) => x.code), blocked, release,
-    };
-    if (req.body?.dryRun) return res.json({ success: true, ...summary });
-    if (blocked.length) {
-      return res.status(409).json({
-        success: false, ...summary,
-        error: `División ${div.code}: ${blocked.map((b) => b.box_code ? `${b.code} (${b.box_code})` : b.code).join(", ")} ` +
-          `todavía tiene${blocked.length > 1 ? "n" : ""} rollos. Mueva ese contenedor a un lugar entre ${target[0]} y ${target[target.length - 1]} primero.`,
-      });
-    }
-    const capacity = BOX_CAPACITY;
-    await client.query("BEGIN");
-    if (removeRows.length) {
-      // empty containers on the removed spots become free (no spot)
-      await client.query(`UPDATE fabric_boxes SET location_id = NULL, placed_at = now() WHERE location_id = ANY($1::bigint[])`, [removeRows.map((x) => x.id)]);
-      await client.query(`DELETE FROM fabric_locations WHERE id = ANY($1::bigint[])`, [removeRows.map((x) => x.id)]);
-    }
-    for (const c of add) {
-      await client.query(
-        `INSERT INTO fabric_locations (container_id, code, capacity, sort_order) VALUES ($1, $2, $3, 0)
-         ON CONFLICT (container_id, code) DO NOTHING`,
-        [div.id, c, capacity]
-      );
-    }
-    // keep A01, A02 … in order
-    await client.query(
-      `UPDATE fabric_locations l SET sort_order = x.rn
-         FROM (SELECT id, row_number() OVER (ORDER BY code) AS rn FROM fabric_locations WHERE container_id = $1) x
-        WHERE l.id = x.id`,
-      [div.id]
-    );
-    await client.query("COMMIT");
-    res.json({ success: true, ...summary });
-  }));
-
-  app.post(`${BASE}/containers/:id/locations`, authenticateToken, withClient(async (req, res, client) => {
-    await client.query("BEGIN");
-    const added = await addLocations(client, req.params.id, req.body || {});
-    await client.query("COMMIT");
-    res.json({ success: true, locationsAdded: added });
-  }));
-
-  async function addLocations(client, containerId, body) {
-    let codes = Array.isArray(body.locations) ? body.locations.map(str).filter(Boolean) : [];
-    const count = Math.min(500, parseInt(body.count, 10) || 0);
-    if (!codes.length && count > 0) {
-      const cont = (await client.query(`SELECT code FROM fabric_containers WHERE id = $1`, [containerId])).rows[0];
-      const prefix = str(body.prefix) || cont?.code || "P";
-      const sep = body.separator != null ? String(body.separator) : "";
-      const start = (await client.query(
-        `SELECT COUNT(*)::int AS n FROM fabric_locations WHERE container_id = $1`, [containerId]
-      )).rows[0].n;
-      codes = Array.from({ length: count }, (_, i) => `${prefix}${sep}${String(start + i + 1).padStart(2, "0")}`);
-    }
-    const capacity = BOX_CAPACITY; // same for every container
-    let added = 0;
-    for (const [i, c] of codes.entries()) {
-      const r = await client.query(
-        `INSERT INTO fabric_locations (container_id, code, capacity, sort_order)
-         VALUES ($1, $2, $3, (SELECT COALESCE(MAX(sort_order),0) + 1 + $4 FROM fabric_locations WHERE container_id = $1))
-         ON CONFLICT (container_id, code) DO NOTHING`,
-        [containerId, c.toUpperCase(), capacity, i]
-      );
-      added += r.rowCount;
-    }
-    return added;
-  }
-
-  app.delete(`${BASE}/locations/:id`, authenticateToken, withClient(async (req, res, client) => {
-    const used = await client.query(
-      `SELECT COUNT(*)::int AS n FROM fabric_rolls WHERE location_id = $1 AND status IN ('assigned','in_stock','at_inspection')`,
-      [req.params.id]
-    );
-    if (used.rows[0].n > 0) return fail(res, 409, "La ubicación tiene rollos. Muévalos primero.");
-    const box = await client.query(
-      `SELECT l.code, b.code AS box_code FROM fabric_locations l JOIN fabric_boxes b ON b.location_id = l.id WHERE l.id = $1`,
-      [req.params.id]
-    );
-    if (box.rows[0]?.box_code) {
-      return fail(res, 409, `En ${box.rows[0].code} está el contenedor ${box.rows[0].box_code}. Quítelo o muévalo primero.`);
-    }
-    await client.query(`DELETE FROM fabric_locations WHERE id = $1`, [req.params.id]);
-    res.json({ success: true });
-  }));
-
-  // ---- Containers (F01…F80) on the spots (A01…E30) ------------------------
-  // GET /boxes → every active container, placed or not.
-  app.get(`${BASE}/boxes`, authenticateToken, withClient(async (req, res, client) => {
-    const { rows } = await client.query(`${BOX_SELECT} WHERE b.is_active ORDER BY b.code`);
-    res.json({ success: true, boxes: rows, catalog: BOX_CATALOG });
-  }));
-
-  // Body: { pairs: [{ locationId, boxCode }], allowMove = true, displace = false }
-  //   • container without a spot      → placed on the spot
-  //   • code that is not one of the catalog containers (F01…F80) → error
-  //   • container on another spot     → it MOVES here with all its rolls (needs allowMove)
-  //   • spot already has a container  → error, or with displace the old one stays
-  //                                     "sin lugar" (keeps its rolls) until it is scanned
-  //                                     on its new spot
-  //   • empty boxCode                 → the container is taken off the spot (keeps its rolls)
-  // All pairs run in one transaction: any error undoes the whole batch.
-  app.post(`${BASE}/boxes/place`, authenticateToken, withClient(async (req, res, client) => {
-    const pairs = Array.isArray(req.body?.pairs) ? req.body.pairs : [];
-    if (!pairs.length) return fail(res, 400, "No hay contenedores que colocar.");
-    if (pairs.length > 500) return fail(res, 400, "Máximo 500 contenedores por operación.");
-    const allowMove = req.body?.allowMove !== false;
-    const displace = req.body?.displace === true;
-    const userId = req.user?.id;
-    const stop = (status, msg) => Object.assign(new Error(msg), { status });
-    const ACTIVE = `('assigned','in_stock','at_inspection')`;
-
-    // Take a container off its spot; its rolls stay in it, without a spot.
-    const unplace = async (box, spot) => {
-      await client.query(`UPDATE fabric_boxes SET location_id = NULL, placed_at = now() WHERE id = $1`, [box.id]);
-      const r = await client.query(
-        `UPDATE fabric_rolls SET location_id = NULL, container_id = NULL, updated_at = now()
-          WHERE box_id = $1 AND status IN ${ACTIVE} RETURNING id`, [box.id]
-      );
-      for (const x of r.rows) await logMove(client, { rollId: x.id, type: "box_moved", from: spot.id, fromBox: box.code, toBox: box.code, userId });
-    };
-
-    await client.query("BEGIN");
-    const done = [];
-    const touched = [];
-    for (const p of pairs) {
-      const locId = parseInt(p?.locationId, 10);
-      const code = normBox(p?.boxCode);
-      if (code && code.length > 40) throw stop(400, `Código de contenedor demasiado largo: ${code}.`);
-      const spot = (await client.query(
-        `SELECT id, code, container_id, capacity FROM fabric_locations WHERE id = $1 FOR UPDATE`, [locId]
-      )).rows[0];
-      if (!spot) throw stop(404, "Lugar no encontrado.");
-      const here = (await client.query(
-        `SELECT id, code FROM fabric_boxes WHERE location_id = $1 FOR UPDATE`, [spot.id]
-      )).rows[0];
-
-      if (!code) {
-        if (!here) continue;
-        await unplace(here, spot);
-        done.push({ action: "removed", box: here.code, from: spot.code });
-        continue;
-      }
-      if (here && here.code.toUpperCase() === code) { touched.push(here.id); continue; }
-      if (here) {
-        if (!displace) throw stop(409, `En ${spot.code} está el contenedor ${here.code}. Quítelo o muévalo primero.`);
-        await unplace(here, spot);
-        done.push({ action: "displaced", box: here.code, from: spot.code });
-      }
-
-      let box = (await client.query(
-        `SELECT b.id, b.code, b.location_id, b.is_active, l.code AS location_code
-           FROM fabric_boxes b LEFT JOIN fabric_locations l ON l.id = b.location_id
-          WHERE UPPER(b.code) = $1 AND b.is_active FOR UPDATE OF b`, [code]
-      )).rows[0];
-      if (!box) throw stop(409, `${code} no es uno de los ${BOX_COUNT} contenedores (${BOX_CATALOG.first}–${BOX_CATALOG.last}).`);
-      if (box && box.location_id && !allowMove) throw stop(409, `${code} ya está en ${box.location_code}.`);
-
-      {
-        const fromId = box.location_id;
-        await client.query(`UPDATE fabric_boxes SET location_id = $2, is_active = TRUE, placed_at = now() WHERE id = $1`, [box.id, spot.id]);
-        const moved = await client.query(
-          `UPDATE fabric_rolls SET location_id = $2, container_id = $3, updated_at = now()
-            WHERE box_id = $1 AND status IN ${ACTIVE} RETURNING id`,
-          [box.id, spot.id, spot.container_id]
-        );
-        for (const x of moved.rows) {
-          await logMove(client, { rollId: x.id, type: "box_moved", from: fromId, to: spot.id, fromBox: code, toBox: code, userId });
-        }
-        done.push({ action: fromId ? "moved" : "placed", box: code, from: box.location_code || null, to: spot.code, rolls: moved.rowCount });
-      }
-      // Rolls registered on this spot before it had a container go into it.
-      await client.query(
-        `UPDATE fabric_rolls SET box_id = $1, updated_at = now()
-          WHERE location_id = $2 AND box_id IS NULL AND status IN ${ACTIVE}`,
-        [box.id, spot.id]
-      );
-      touched.push(box.id);
-    }
-    await client.query("COMMIT");
-    const boxes = [];
-    for (const id of touched) boxes.push(await boxInfo(client, id));
-    res.json({ success: true, done, boxes });
-  }));
-
-  app.delete(`${BASE}/containers/:id`, authenticateToken, withClient(async (req, res, client) => {
-    const used = await client.query(
-      `SELECT COUNT(*)::int AS n FROM fabric_rolls WHERE container_id = $1 AND status IN ('assigned','in_stock','at_inspection')`,
-      [req.params.id]
-    );
-    if (used.rows[0].n > 0) return fail(res, 409, "Los contenedores de la división tienen rollos. Muévalos primero.");
-    await client.query(
-      `UPDATE fabric_boxes SET location_id = NULL WHERE location_id IN (SELECT id FROM fabric_locations WHERE container_id = $1)`,
-      [req.params.id]
-    );
-    await client.query(`UPDATE fabric_containers SET is_active = FALSE WHERE id = $1`, [req.params.id]);
-    res.json({ success: true });
-  }));
-
-  // ======================================================================
-  //  FABRIC INSPECTION
-  // ======================================================================
-
-  app.get(`${BASE}/inspection-requests`, authenticateToken, withClient(async (req, res, client) => {
-    const statuses = String(req.query.status || "open,partial").split(",").map((s) => s.trim()).filter(Boolean);
-    const { rows } = await client.query(
-      `SELECT ir.*,
-              COALESCE((
-                SELECT json_agg(json_build_object(
-                         'id', r.id, 'roll_no', r.roll_no, 'po_number', r.po_number, 'supplier', r.supplier,
-                         'fabric_name', r.fabric_name, 'color', r.color, 'lot', r.lot, 'yards', r.yards,
-                         'meters', r.meters, 'status', r.status, 'sent_at', it.sent_at,
-                         'container_code', c.code, 'location_code', l.code, 'box_code', b.code)
-                       ORDER BY b.code, l.code, r.roll_no)
-                  FROM fabric_inspection_request_items it
-                  JOIN fabric_rolls r ON r.id = it.roll_id
-                  LEFT JOIN fabric_containers c ON c.id = r.container_id
-                  LEFT JOIN fabric_locations l ON l.id = r.location_id
-                  LEFT JOIN fabric_boxes b ON b.id = r.box_id
-                 WHERE it.request_id = ir.id
-              ), '[]'::json) AS rolls
-         FROM fabric_inspection_requests ir
-        WHERE ir.status = ANY($1::text[])
-        ORDER BY ir.created_at DESC
-        LIMIT 200`,
-      [statuses]
-    );
-    res.json({ success: true, requests: rows });
-  }));
-
-  // Inspection team asks for rolls. Body: { rollIds, notes }
-  app.post(`${BASE}/inspection-requests`, authenticateToken, withClient(async (req, res, client) => {
-    const ids = idList(req.body?.rollIds);
-    if (!ids.length) return fail(res, 400, "Seleccione al menos un rollo.");
-    const check = await client.query(
-      `SELECT r.id, r.roll_no, r.status,
-              EXISTS (SELECT 1 FROM fabric_inspection_request_items it
-                        JOIN fabric_inspection_requests ir ON ir.id = it.request_id
-                       WHERE it.roll_id = r.id AND it.sent_at IS NULL AND ir.status IN ('open','partial')) AS busy
-         FROM fabric_rolls r WHERE r.id = ANY($1::bigint[])`,
-      [ids]
-    );
-    const bad = check.rows.filter((r) => r.status !== "in_stock" || r.busy);
-    if (bad.length) {
-      return fail(res, 409, `Estos rollos no están disponibles: ${bad.map((r) => r.roll_no).join(", ")}`);
-    }
-    await client.query("BEGIN");
-    const ins = await client.query(
-      `INSERT INTO fabric_inspection_requests (notes, requested_by, requested_by_name)
-       VALUES ($1,$2,$3) RETURNING id`,
-      [str(req.body?.notes), req.user?.id ?? null, req.user?.full_name || req.user?.username || null]
-    );
-    const id = ins.rows[0].id;
-    await client.query(
-      `UPDATE fabric_inspection_requests SET request_no = 'INS-' || LPAD(id::text, 5, '0') WHERE id = $1`, [id]
-    );
-    for (const rollId of ids) {
-      await client.query(`INSERT INTO fabric_inspection_request_items (request_id, roll_id) VALUES ($1,$2)`, [id, rollId]);
-    }
-    await client.query("COMMIT");
-    const { rows } = await client.query(`SELECT * FROM fabric_inspection_requests WHERE id = $1`, [id]);
-    res.json({ success: true, request: rows[0] });
-  }));
-
-  // Warehouse sends the rolls. Body: { rollIds? }  (default: every unsent roll)
-  app.post(`${BASE}/inspection-requests/:id/send`, authenticateToken, withClient(async (req, res, client) => {
-    const reqId = parseInt(req.params.id, 10);
-    const head = await client.query(`SELECT * FROM fabric_inspection_requests WHERE id = $1`, [reqId]);
-    if (!head.rows.length) return fail(res, 404, "Solicitud no encontrada.");
-    if (!["open", "partial"].includes(head.rows[0].status)) return fail(res, 409, "La solicitud ya fue cerrada.");
-
-    const wanted = idList(req.body?.rollIds);
-    await client.query("BEGIN");
-    const items = await client.query(
-      `SELECT it.roll_id, r.location_id, r.status
-         FROM fabric_inspection_request_items it JOIN fabric_rolls r ON r.id = it.roll_id
-        WHERE it.request_id = $1 AND it.sent_at IS NULL
-          ${wanted.length ? "AND it.roll_id = ANY($2::bigint[])" : ""}
-        FOR UPDATE OF r`,
-      wanted.length ? [reqId, wanted] : [reqId]
-    );
-    let sent = 0;
-    const skipped = [];
-    for (const it of items.rows) {
-      if (it.status !== "in_stock") { skipped.push(it.roll_id); continue; }
-      await client.query(
-        `UPDATE fabric_rolls SET status = 'at_inspection', out_at = now(), updated_at = now() WHERE id = $1`, [it.roll_id]
-      );
-      await client.query(
-        `UPDATE fabric_inspection_request_items SET sent_at = now() WHERE request_id = $1 AND roll_id = $2`, [reqId, it.roll_id]
-      );
-      await logMove(client, { rollId: it.roll_id, type: "inspection_out", from: it.location_id, reference: head.rows[0].request_no, userId: req.user?.id });
-      sent++;
-    }
-    const left = await client.query(
-      `SELECT COUNT(*)::int AS n FROM fabric_inspection_request_items WHERE request_id = $1 AND sent_at IS NULL`, [reqId]
-    );
-    const status = left.rows[0].n === 0 ? "sent" : sent > 0 || head.rows[0].status === "partial" ? "partial" : "open";
-    await client.query(
-      `UPDATE fabric_inspection_requests
-          SET status = $2::varchar, sent_at = CASE WHEN $2::varchar = 'sent' THEN now() ELSE sent_at END
-        WHERE id = $1`,
-      [reqId, status]
-    );
-    await client.query("COMMIT");
-    res.json({ success: true, sent, skipped, status });
-  }));
-
-  app.post(`${BASE}/inspection-requests/:id/cancel`, authenticateToken, withClient(async (req, res, client) => {
-    const { rowCount } = await client.query(
-      `UPDATE fabric_inspection_requests SET status = 'cancelled' WHERE id = $1 AND status = 'open'`, [req.params.id]
-    );
-    if (!rowCount) return fail(res, 409, "Solo se puede cancelar una solicitud que no se ha enviado.");
-    res.json({ success: true });
-  }));
-
-  // Send rolls straight from stock to inspection (no request). Body: { ids, notes? }
-  // Any open request that already listed one of these rolls is marked as sent for it.
-  app.post(`${BASE}/rolls/send-to-inspection`, authenticateToken, withClient(async (req, res, client) => {
-    const ids = idList(req.body?.ids);
-    if (!ids.length) return fail(res, 400, "Seleccione al menos un rollo.");
-    const note = str(req.body?.notes);
-    await client.query("BEGIN");
-    const { rows } = await client.query(
-      `SELECT id, roll_no, status, location_id FROM fabric_rolls WHERE id = ANY($1::bigint[]) FOR UPDATE`, [ids]
-    );
-    const bad = rows.filter((r) => r.status !== "in_stock");
-    if (bad.length) {
-      await client.query("ROLLBACK");
-      return fail(res, 409, `Estos rollos no están en inventario: ${bad.map((r) => r.roll_no).join(", ")}`);
-    }
-    for (const r of rows) {
-      await client.query(
-        `UPDATE fabric_rolls SET status = 'at_inspection', out_at = now(), updated_at = now() WHERE id = $1`, [r.id]
-      );
-      await logMove(client, { rollId: r.id, type: "inspection_out", from: r.location_id, reason: note, userId: req.user?.id });
-    }
-    const touched = await client.query(
-      `UPDATE fabric_inspection_request_items it SET sent_at = now()
-         FROM fabric_inspection_requests ir
-        WHERE ir.id = it.request_id AND ir.status IN ('open','partial')
-          AND it.sent_at IS NULL AND it.roll_id = ANY($1::bigint[])
-        RETURNING it.request_id`,
-      [rows.map((r) => r.id)]
-    );
-    const reqIds = [...new Set(touched.rows.map((t) => t.request_id))];
-    if (reqIds.length) {
-      await client.query(
-        `UPDATE fabric_inspection_requests ir
-            SET status = CASE WHEN x.pending = 0 THEN 'sent' ELSE 'partial' END,
-                sent_at = CASE WHEN x.pending = 0 THEN now() ELSE ir.sent_at END
-           FROM (SELECT request_id, COUNT(*) FILTER (WHERE sent_at IS NULL)::int AS pending
-                   FROM fabric_inspection_request_items WHERE request_id = ANY($1::bigint[])
-                  GROUP BY request_id) x
-          WHERE ir.id = x.request_id`,
-        [reqIds]
-      );
-    }
-    await client.query("COMMIT");
-    res.json({ success: true, sent: rows.length });
-  }));
-
-  // PDA scan flow for inspection: Lugar → Contenedor → Rollos. Nothing is saved here;
-  // the rolls are sent with /rolls/send-to-inspection once the user confirms.
-  // Body: { raw, step: 'location'|'box'|'roll', locationId?, boxId? }
-  // A spot label scanned at any step answers kind 'location' (start over on that spot).
-  app.post(`${BASE}/inspection/scan`, authenticateToken, withClient(async (req, res, client) => {
-    const raw = String(req.body?.raw ?? "");
-    const step = req.body?.step;
-    if (!cleanScan(raw)) return fail(res, 400, "No se pudo leer el código.");
-
-    if (step === "location") {
-      const hit = await classifyCode(client, raw, "spot");
-      if (hit?.kind === "location") return res.json({ success: true, kind: "location", location: hit.location });
-      if (hit?.kind === "box") return fail(res, 409, `${hit.box.code} es un contenedor. Escanee primero el lugar.`);
-      return fail(res, 404, "No se reconoce el lugar. Escanee la etiqueta del lugar.");
-    }
-
-    if (step === "box") {
-      const locationId = parseInt(req.body?.locationId, 10);
-      if (!locationId) return fail(res, 400, "Escanee primero el lugar.");
-      const hit = await classifyCode(client, raw, "box");
-      if (hit?.kind === "location") return res.json({ success: true, kind: "location", location: hit.location });
-      if (hit?.kind === "invalid_box") return fail(res, 409, hit.error);
-      if (hit?.kind !== "box") return fail(res, 404, "No se reconoce el contenedor.");
-      const B = hit.box;
-      if (String(B.location_id) !== String(locationId)) {
-        return fail(res, 409, B.location_code
-          ? `${B.code} no está en este lugar (está en ${B.location_code}).`
-          : `${B.code} no tiene lugar registrado.`);
-      }
-      return res.json({ success: true, kind: "box", box: B });
-    }
-
-    // Only the roll: its container and spot are already known.
-    if (step === "roll" && !parseInt(req.body?.boxId, 10)) {
-      const f = await findScannedRoll(client, raw);
-      if (f.error || !f.rows.length) {
-        const hit = await classifyCode(client, raw, null);
-        if (hit?.kind === "location") return fail(res, 409, `${hit.location.code} es un lugar. Escanee la etiqueta del rollo.`);
-        if (hit?.kind === "box" || hit?.kind === "invalid_box") return fail(res, 409, "Eso es un contenedor. Escanee la etiqueta del rollo.");
-        if (f.error) return fail(res, f.status || 400, f.error);
-        return fail(res, 404, `No existe el rollo ${f.scan.roll_no}.`);
-      }
-      const roll = f.rows.find((r) => r.status === "in_stock") || f.rows.find((r) => r.status === "at_inspection") || f.rows[0];
-      if (roll.status === "at_inspection") return fail(res, 409, `${roll.roll_no} ya está en inspección.`);
-      if (roll.status !== "in_stock") return fail(res, 409, `${roll.roll_no} no está en inventario.`);
-      return res.json({ success: true, kind: "roll", roll });
-    }
-
-    if (step === "roll") {
-      const boxId = parseInt(req.body?.boxId, 10);
-      const hit = await classifyScan(client, raw, null, true);
-      if (hit?.kind === "location") return res.json({ success: true, kind: "location", location: hit.location });
-      if (hit?.kind === "box") {
-        if (String(hit.box.id) === String(boxId)) return res.json({ success: true, kind: "box", box: hit.box });
-        return fail(res, 409, `Para cambiar a ${hit.box.code}, escanee primero su lugar.`);
-      }
-      const f = await findScannedRoll(client, raw);
-      if (f.error) return fail(res, f.status || 400, f.error);
-      if (!f.rows.length) return fail(res, 404, `No existe el rollo ${f.scan.roll_no}.`);
-      const roll = f.rows.find((r) => String(r.box_id) === String(boxId)) || f.rows[0];
-      if (roll.status === "at_inspection") return fail(res, 409, `${roll.roll_no} ya está en inspección.`);
-      if (roll.status !== "in_stock") return fail(res, 409, `${roll.roll_no} no está en inventario.`);
-      if (String(roll.box_id) !== String(boxId)) {
-        return fail(res, 409, roll.box_code
-          ? `${roll.roll_no} no está en este contenedor (está en ${roll.box_code}).`
-          : `${roll.roll_no} no tiene contenedor registrado.`);
-      }
-      return res.json({ success: true, kind: "roll", roll });
-    }
-
-    return fail(res, 400, "Paso de escaneo no válido.");
-  }));
-
-  // Rolls come back from inspection. Body: { ids, result: 'approved'|'rejected', boxId? }
-  // Without boxId each roll goes back to its own container (wherever it is now).
-  app.post(`${BASE}/rolls/return-from-inspection`, authenticateToken, withClient(async (req, res, client) => {
-    const ids = idList(req.body?.ids);
-    const result = ["approved", "rejected"].includes(req.body?.result) ? req.body.result : null;
-    if (!ids.length || !result) return fail(res, 400, "Seleccione rollos y el resultado de la inspección.");
-    const boxId = await boxIdFrom(client, req.body);
-    if (boxId) {
-      const room = await roomInBox(client, boxId, ids, ids.length);
-      if (room.error) return fail(res, room.status, room.error);
-    } else if (req.body?.locationId) {
-      return fail(res, 409, "En ese lugar no hay contenedor.");
-    }
-    await client.query("BEGIN");
-    const { rows } = await client.query(
-      `UPDATE fabric_rolls r
-          SET status = 'in_stock', inspection_result = $2, out_at = NULL,
-              box_id = COALESCE($3::bigint, r.box_id),
-              location_id = COALESCE(nb.location_id, r.location_id),
-              container_id = COALESCE(nl.container_id, r.container_id),
-              updated_at = now()
-         FROM fabric_rolls r0
-         LEFT JOIN fabric_boxes nb ON nb.id = COALESCE($3::bigint, r0.box_id)
-         LEFT JOIN fabric_locations nl ON nl.id = nb.location_id
-        WHERE r.id = r0.id AND r.id = ANY($1::bigint[]) AND r.status = 'at_inspection'
-        RETURNING r.id, r.location_id`,
-      [ids, result, boxId]
-    );
-    for (const r of rows) {
-      await logMove(client, { rollId: r.id, type: "inspection_back", to: r.location_id, reason: result, userId: req.user?.id });
-    }
-    await client.query("COMMIT");
-    res.json({ success: true, updated: rows.length, skipped: ids.length - rows.length });
-  }));
-
-  // ======================================================================
-  //  RECEIVE FROM INSPECTION — with the balance (yardas / metros)
-  // ======================================================================
-  // PDA flow (Inspección › Recibir):
-  //   1 scan the roll          POST /inspection/return-scan   (kind: roll)
-  //   2 type the balance       yardas or metros (the other is calculated)
-  //   3 scan the container     POST /inspection/return-scan   (kind: box)
-  //   4 scan the spot          POST /inspection/return-scan   (kind: location)
-  //   5 save                   POST /inspection/receive
-  // The scan endpoint recognises any of the three labels at any step, so the
-  // user can scan them in any order. Nothing is saved until step 5.
-
-  const YD_TO_M = 0.9144;
-  const round = (v, d = 2) => Math.round(Number(v) * 10 ** d) / 10 ** d;
-  const STATUS_TEXT = {
-    requested: "en Skytex", assigned: "esperando llegada", arrived: "en recepción, sin guardar",
-    temporary: "en lugar temporal", in_stock: "en inventario", at_inspection: "en inspección",
-    returned: "devuelto al proveedor", cancelled: "cancelado",
-  };
-
-  // Body: { raw, expect: 'roll'|'box'|'location' }  → { kind, roll|box|location }
-  app.post(`${BASE}/inspection/return-scan`, authenticateToken, withClient(async (req, res, client) => {
-    const raw = String(req.body?.raw ?? "");
-    if (!cleanScan(raw)) return fail(res, 400, "No se pudo leer el código.");
-    const expect = ["roll", "box", "location"].includes(req.body?.expect) ? req.body.expect : "roll";
-    const hit = await classifyScan(client, raw, expect === "location" ? "spot" : expect === "box" ? "box" : null, expect === "roll");
-    if (hit?.kind === "location") return res.json({ success: true, kind: "location", location: hit.location });
-    if (hit?.kind === "box") return res.json({ success: true, kind: "box", box: hit.box });
-    if (hit?.kind === "invalid_box") return fail(res, 409, hit.error);
-
-    const f = await findScannedRoll(client, raw);
-    if (f.error) return fail(res, f.status || 400, f.error);
-    if (!f.rows.length) return fail(res, 404, `No existe el rollo ${f.scan.roll_no}.`);
-    const roll = f.rows.find((r) => r.status === "at_inspection") || f.rows[0];
-    if (roll.status !== "at_inspection") {
-      return fail(res, 409, `${roll.roll_no} no está en inspección (está ${STATUS_TEXT[roll.status] || roll.status}).`);
-    }
-    res.json({ success: true, kind: "roll", roll });
-  }));
-
-  // Body: { rollId, result: 'approved'|'rejected', yards?, meters?, boxId, locationId, note? }
-  // yards or meters is required (the other one is calculated).
-  app.post(`${BASE}/inspection/receive`, authenticateToken, withClient(async (req, res, client) => {
-    const rollId = parseInt(req.body?.rollId, 10);
-    const result = ["approved", "rejected"].includes(req.body?.result) ? req.body.result : null;
-    let yards = numOrNull(req.body?.yards);
-    let meters = numOrNull(req.body?.meters);
-    const boxId = parseInt(req.body?.boxId, 10);
-    const locationId = parseInt(req.body?.locationId, 10);
-    const note = str(req.body?.note);
-
-    if (!rollId) return fail(res, 400, "Escanee el rollo.");
-    if (!result) return fail(res, 400, "Indique si el rollo fue aprobado o rechazado.");
-    if (yards == null && meters == null) return fail(res, 400, "Escriba el saldo en yardas o en metros.");
-    if (yards == null) yards = meters / YD_TO_M;
-    if (meters == null) meters = yards * YD_TO_M;
-    yards = round(yards); meters = round(meters);
-    if (!(yards > 0) || !(meters > 0)) return fail(res, 400, "El saldo debe ser mayor que cero.");
-    if (yards > 100000) return fail(res, 400, "El saldo no parece correcto. Revise los números.");
-    if (!boxId) return fail(res, 400, "Escanee el contenedor donde se guarda el rollo.");
-    if (!locationId) return fail(res, 400, "Escanee el lugar del contenedor.");
-
-    const room = await roomInBox(client, boxId, [rollId], 1);
-    if (room.error) return fail(res, room.status, room.error, { code: room.code });
-    const B = room.B;
-    if (String(B.location_id) !== String(locationId)) {
-      const L = await locationInfo(client, locationId);
-      return fail(res, 409, `${B.code} no está en ${L?.code || "ese lugar"} (está en ${B.location_code}). Escanee el lugar correcto.`, { code: "box_location_mismatch" });
-    }
-
-    await client.query("BEGIN");
-    const cur = await client.query(`SELECT * FROM fabric_rolls WHERE id = $1 FOR UPDATE`, [rollId]);
-    const r = cur.rows[0];
-    if (!r) { await client.query("ROLLBACK"); return fail(res, 404, "Rollo no encontrado."); }
-    if (r.status !== "at_inspection") {
-      await client.query("ROLLBACK");
-      return fail(res, 409, `${r.roll_no} ya no está en inspección (está ${STATUS_TEXT[r.status] || r.status}).`);
-    }
-
-    await client.query(
-      `UPDATE fabric_rolls
-          SET status = 'in_stock', inspection_result = $2, out_at = NULL,
-              box_id = $3, location_id = $4, container_id = $5, location_set_at = now(),
-              orig_yards = COALESCE(orig_yards, yards), orig_meters = COALESCE(orig_meters, meters),
-              yards = $6, meters = $7,
-              inspected_at = now(), inspected_by = $8, updated_at = now()
-        WHERE id = $1`,
-      [rollId, result, B.id, B.location_id, B.container_id, yards, meters, req.user?.id || null]
-    );
-    const ins = await client.query(
-      `INSERT INTO fabric_inspection_returns
-         (roll_id, result, yards_before, meters_before, yards_balance, meters_balance,
-          box_id, box_code, location_id, location_code, note, user_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-       RETURNING *`,
-      [rollId, result, r.yards, r.meters, yards, meters,
-       B.id, B.code, B.location_id, B.location_code, note, req.user?.id || null]
-    );
-    await logMove(client, {
-      rollId, type: "inspection_back", from: r.location_id, to: B.location_id, toBox: B.code,
-      reason: result, reference: `Saldo ${yards} yd · ${meters} m`.slice(0, 120), userId: req.user?.id,
-    });
-    await client.query("COMMIT");
-
-    const out = await client.query(`${ROLL_SELECT} WHERE r.id = $1`, [rollId]);
-    res.json({ success: true, roll: out.rows[0], return: ins.rows[0] });
-  }));
-
-  // History of returns. GET /inspection/returns?from=YYYY-MM-DD&to=YYYY-MM-DD (default today)
-  app.get(`${BASE}/inspection/returns`, authenticateToken, withClient(async (req, res, client) => {
-    const ok = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || "");
-    const today = new Date().toISOString().slice(0, 10);
-    const from = ok(req.query.from) ? req.query.from : today;
-    const to = ok(req.query.to) ? req.query.to : from;
-    const { rows } = await client.query(
-      `SELECT ir.*, r.roll_no, r.po_number, r.supplier, r.fabric_name, r.color, r.lot, u.full_name AS user_name
-         FROM fabric_inspection_returns ir
-         JOIN fabric_rolls r ON r.id = ir.roll_id
-         LEFT JOIN users u ON u.id = ir.user_id
-        WHERE ir.created_at::date BETWEEN $1 AND $2
-        ORDER BY ir.created_at DESC
-        LIMIT 2000`,
-      [from, to]
-    );
-    const sum = (k) => rows.reduce((a, x) => a + (Number(x[k]) || 0), 0);
-    res.json({
-      success: true, from, to, returns: rows,
-      totals: {
-        rolls: rows.length,
-        approved: rows.filter((x) => x.result === "approved").length,
-        rejected: rows.filter((x) => x.result === "rejected").length,
-        yardsBefore: sum("yards_before"), yardsBalance: sum("yards_balance"),
-        metersBefore: sum("meters_before"), metersBalance: sum("meters_balance"),
-      },
-    });
-  }));
-
-  // ======================================================================
-  //  INVENTORY AUDIT — physical count of a container vs the system
-  // ======================================================================
-  //   POST /audits                 { raw | boxId }  start (or resume) the audit of a container
-  //   POST /audits/:id/scan        { raw }          one roll scanned in the container
-  //   POST /audits/:id/finish      { note? }        close it and compute the result
-  //   POST /audits/:id/cancel                       discard it
-  //   POST /audits/:id/fix-extras                   move the extra rolls (in stock elsewhere) into this container
-  //   GET  /audits?from&to&status                   list (with totals and accuracy)
-  //   GET  /audits/:id                              one audit with its rolls
-  //   GET  /audits/summary?days=30                  accuracy, coverage, last audit per container
-  // The expected rolls are the container's in_stock rolls when the audit starts.
-
-  const AUDIT_STATUS_TEXT = {
-    requested: "en Skytex", assigned: "reservado, sin recibir", arrived: "en recepción, sin guardar",
-    temporary: "en lugar temporal", in_stock: "en inventario", at_inspection: "en inspección",
-    returned: "devuelto al proveedor", cancelled: "cancelado",
-  };
-  const auditCounts = async (client, id) => (await client.query(
-    `SELECT COUNT(*) FILTER (WHERE expected)::int                       AS expected,
-            COUNT(*) FILTER (WHERE result = 'found')::int               AS found,
-            COUNT(*) FILTER (WHERE expected AND result = 'missing')::int AS pending,
-            COUNT(*) FILTER (WHERE result = 'extra')::int               AS extra,
-            COUNT(*) FILTER (WHERE result = 'unknown')::int             AS unknown,
-            COUNT(*) FILTER (WHERE scanned_at IS NOT NULL)::int         AS scanned
-       FROM fabric_inventory_audit_items WHERE audit_id = $1`, [id])).rows[0];
-  const auditRow = async (client, id) => (await client.query(
-    `SELECT a.*, us.full_name AS started_by_name, uf.full_name AS finished_by_name
-       FROM fabric_inventory_audits a
-       LEFT JOIN users us ON us.id = a.started_by
-       LEFT JOIN users uf ON uf.id = a.finished_by
-      WHERE a.id = $1`, [id])).rows[0] || null;
-  const auditId = (req) => parseInt(req.params.id, 10) || 0;
-  // Items of an audit with the roll's fabric / color and where it is now.
-  // While open only the scanned ones (blind count).
-  const auditItems = async (client, id, open) => (await client.query(
-    `SELECT i.*, r.fabric_name, r.color, r.lot, r.po_number, r.status AS status_now, b.code AS box_now
-       FROM fabric_inventory_audit_items i
-       LEFT JOIN fabric_rolls r ON r.id = i.roll_id
-       LEFT JOIN fabric_boxes b ON b.id = r.box_id
-      WHERE i.audit_id = $1 ${open ? "AND i.scanned_at IS NOT NULL" : ""}
-      ORDER BY i.scanned_at DESC NULLS LAST, i.roll_no`, [id])).rows
-    .map((i) => ({ ...i, system_status_text: i.system_status ? AUDIT_STATUS_TEXT[i.system_status] || i.system_status : null }));
-
-  // Start the audit of a container (or resume the one already open there).
-  app.post(`${BASE}/audits`, authenticateToken, withClient(async (req, res, client) => {
-    let B = null;
-    const boxId = parseInt(req.body?.boxId, 10);
-    if (boxId) B = await boxInfo(client, boxId);
-    else {
-      const raw = String(req.body?.raw ?? "");
-      if (!cleanScan(raw)) return fail(res, 400, "Escanee la etiqueta del contenedor.");
-      const hit = await classifyScan(client, raw, "box", false);
-      if (hit?.kind === "invalid_box") return fail(res, 409, hit.error);
-      if (hit?.kind === "location") B = hit.location.box_id ? await boxInfo(client, hit.location.box_id) : null;
-      else if (hit?.kind === "box") B = hit.box;
-      if (!B && hit?.kind === "location") return fail(res, 409, `${hit.location.code} no tiene contenedor. Escanee un contenedor.`);
-      if (!B) return fail(res, 404, "Eso no es un contenedor. Escanee la etiqueta del contenedor (F01).");
-    }
-    if (!B) return fail(res, 404, "Contenedor no encontrado.");
-
-    const open = await client.query(`SELECT id FROM fabric_inventory_audits WHERE box_id = $1 AND status = 'open' ORDER BY id DESC LIMIT 1`, [B.id]);
-    if (open.rows[0]) {
-      const id = open.rows[0].id;
-      return res.json({ success: true, resumed: true, audit: await auditRow(client, id), counts: await auditCounts(client, id) });
-    }
-
-    await client.query("BEGIN");
-    const a = await client.query(
-      `INSERT INTO fabric_inventory_audits(box_id, box_code, location_id, location_code, container_code, started_by)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-      [B.id, B.code, B.location_id, B.location_code, B.container_code, req.user?.id || null]
-    );
-    const id = a.rows[0].id;
-    // Snapshot: what the system says is in the container right now.
-    await client.query(
-      `INSERT INTO fabric_inventory_audit_items(audit_id, roll_id, roll_no, expected, result, yards, system_status, system_box_code, system_location_code)
-       SELECT $1, r.id, r.roll_no, TRUE, 'missing', r.yards, r.status, $3, $4
-         FROM fabric_rolls r WHERE r.box_id = $2 AND r.status = 'in_stock'
-       ON CONFLICT (audit_id, roll_no) DO NOTHING`,
-      [id, B.id, B.code, B.location_code]
-    );
-    const c = await auditCounts(client, id);
-    await client.query(
-      `UPDATE fabric_inventory_audits SET expected = $2,
-              yards_expected = (SELECT COALESCE(SUM(yards),0) FROM fabric_inventory_audit_items WHERE audit_id = $1 AND expected)
-        WHERE id = $1`, [id, c.expected]);
-    await client.query("COMMIT");
-    res.json({ success: true, resumed: false, audit: await auditRow(client, id), counts: c });
-  }));
-
-  // One roll scanned during the audit.
-  app.post(`${BASE}/audits/:id/scan`, authenticateToken, withClient(async (req, res, client) => {
-    const id = auditId(req);
-    const A = await auditRow(client, id);
-    if (!A) return fail(res, 404, "Auditoría no encontrada.");
-    if (A.status !== "open") return fail(res, 409, "Esta auditoría ya está cerrada.");
-    const raw = String(req.body?.raw ?? "");
-    if (!cleanScan(raw)) return fail(res, 400, "No se pudo leer el código.");
-
-    const label = await classifyScan(client, raw, null, true);
-    if (label?.kind === "box" || label?.kind === "location" || label?.kind === "invalid_box") {
-      return fail(res, 409, `Eso es la etiqueta de ${label.box?.code || label.location?.code || "un contenedor"}. Escanee los rollos de ${A.box_code}.`, { code: "label" });
-    }
-
-    const f = await findScannedRoll(client, raw);
-    if (f.error) return fail(res, f.status || 400, f.error);
-    const rollNo = f.scan.roll_no;
-    const me = req.user?.id || null;
-
-    // Already scanned in this audit?
-    const prev = await client.query(
-      `SELECT * FROM fabric_inventory_audit_items WHERE audit_id = $1 AND (roll_id = ANY($2::bigint[]) OR UPPER(roll_no) = UPPER($3))`,
-      [id, f.rows.map((r) => r.id), rollNo]
-    );
-    const row = prev.rows[0];
-    if (row && row.scanned_at) {
-      return res.json({ success: true, result: "duplicate", item: row, counts: await auditCounts(client, id) });
-    }
-    if (row && row.expected) {
-      const u = await client.query(
-        `UPDATE fabric_inventory_audit_items SET result = 'found', scanned_at = now(), scanned_by = $2 WHERE id = $1 RETURNING *`,
-        [row.id, me]);
-      const fr = f.rows.find((x) => String(x.id) === String(row.roll_id)) || f.rows[0] || {};
-      return res.json({ success: true, result: "found", item: { ...u.rows[0], fabric_name: fr.fabric_name, color: fr.color }, counts: await auditCounts(client, id) });
-    }
-
-    const r = f.rows.find((x) => x.status === "in_stock") || f.rows[0];
-    const ins = await client.query(
-      `INSERT INTO fabric_inventory_audit_items(audit_id, roll_id, roll_no, expected, result, yards, system_status, system_box_code, system_location_code, scanned_at, scanned_by)
-       VALUES ($1,$2,$3,FALSE,$4,$5,$6,$7,$8,now(),$9)
-       ON CONFLICT (audit_id, roll_no) DO UPDATE SET scanned_at = now()
-       RETURNING *`,
-      [id, r?.id || null, r?.roll_no || rollNo, r ? "extra" : "unknown", r?.yards ?? null,
-       r?.status || null, r?.box_code || null, r?.location_code || null, me]
-    );
-    const item = { ...ins.rows[0], fabric_name: r?.fabric_name, color: r?.color, system_status_text: r ? AUDIT_STATUS_TEXT[r.status] || r.status : null };
-    res.json({ success: true, result: item.result, item, counts: await auditCounts(client, id) });
-  }));
-
-  // Close the audit: unscanned expected rolls stay «missing»; compute accuracy.
-  app.post(`${BASE}/audits/:id/finish`, authenticateToken, withClient(async (req, res, client) => {
-    const id = auditId(req);
-    const A = await auditRow(client, id);
-    if (!A) return fail(res, 404, "Auditoría no encontrada.");
-    if (A.status !== "open") return fail(res, 409, "Esta auditoría ya está cerrada.");
-    const c = await auditCounts(client, id);
-    const total = c.found + c.pending + c.extra + c.unknown;
-    const accuracy = total ? Math.round((c.found / total) * 10000) / 100 : 100;
-    await client.query(
-      `UPDATE fabric_inventory_audits
-          SET status = 'closed', found = $2, missing = $3, extra = $4, unknown = $5, accuracy = $6,
-              yards_found = (SELECT COALESCE(SUM(yards),0) FROM fabric_inventory_audit_items WHERE audit_id = $1 AND result = 'found'),
-              note = $7, finished_by = $8, finished_at = now()
-        WHERE id = $1`,
-      [id, c.found, c.pending, c.extra, c.unknown, accuracy, str(req.body?.note), req.user?.id || null]
-    );
-    res.json({ success: true, audit: await auditRow(client, id), items: await auditItems(client, id, false) });
-  }));
-
-  app.post(`${BASE}/audits/:id/cancel`, authenticateToken, withClient(async (req, res, client) => {
-    const id = auditId(req);
-    const u = await client.query(`UPDATE fabric_inventory_audits SET status = 'cancelled', finished_at = now(), finished_by = $2 WHERE id = $1 AND status = 'open' RETURNING id`, [id, req.user?.id || null]);
-    if (!u.rows.length) return fail(res, 409, "La auditoría no está abierta.");
-    res.json({ success: true });
-  }));
-
-  // Fix: move the extra rolls that the system has in stock in another container
-  // into the audited one (where they physically are).
-  app.post(`${BASE}/audits/:id/fix-extras`, authenticateToken, withClient(async (req, res, client) => {
-    const id = auditId(req);
-    const A = await auditRow(client, id);
-    if (!A) return fail(res, 404, "Auditoría no encontrada.");
-    if (A.status !== "closed") return fail(res, 409, "Termine la auditoría antes de corregir.");
-    if (!A.box_id) return fail(res, 409, "El contenedor de esta auditoría ya no existe.");
-    const items = (await client.query(
-      `SELECT i.id, i.roll_id FROM fabric_inventory_audit_items i JOIN fabric_rolls r ON r.id = i.roll_id
-        WHERE i.audit_id = $1 AND i.result = 'extra' AND i.fixed_at IS NULL AND r.status = 'in_stock'`, [id])).rows;
-    if (!items.length) return fail(res, 409, "No hay sobrantes en inventario que se puedan mover.");
-    try {
-      await client.query("BEGIN");
-      const r = await assignRolls(client, { ids: items.map((x) => x.roll_id), boxId: A.box_id, userId: req.user?.id, inTx: true });
-      await client.query(`UPDATE fabric_inventory_audit_items SET fixed_at = now() WHERE id = ANY($1::bigint[])`, [items.map((x) => x.id)]);
-      await client.query("COMMIT");
-      res.json({ success: true, moved: r.updated, box: A.box_code });
-    } catch (e) {
-      await client.query("ROLLBACK").catch(() => {});
-      return fail(res, e.status || 409, e.message, { code: e.code });
-    }
-  }));
-
-  app.get(`${BASE}/audits/summary`, authenticateToken, withClient(async (req, res, client) => {
-    const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
-    const tot = (await client.query(
-      `SELECT COUNT(*)::int AS audits, COALESCE(SUM(found),0)::int AS found, COALESCE(SUM(missing),0)::int AS missing,
-              COALESCE(SUM(extra),0)::int AS extra, COALESCE(SUM(unknown),0)::int AS unknown,
-              COALESCE(SUM(expected),0)::int AS expected, COUNT(DISTINCT box_id)::int AS boxes
-         FROM fabric_inventory_audits WHERE status = 'closed' AND finished_at >= now() - ($1 || ' days')::interval`, [String(days)])).rows[0];
-    const denom = tot.found + tot.missing + tot.extra + tot.unknown;
-    // Every placed container with its last closed audit.
-    const boxes = (await client.query(
-      `SELECT b.id, b.code, l.code AS location_code, c.code AS container_code,
-              (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS stored,
-              la.id AS audit_id, la.accuracy, la.finished_at, la.missing, la.extra, la.unknown,
-              (SELECT id FROM fabric_inventory_audits o WHERE o.box_id = b.id AND o.status = 'open' ORDER BY id DESC LIMIT 1) AS open_audit_id
-         FROM fabric_boxes b
-         JOIN fabric_locations l ON l.id = b.location_id
-         LEFT JOIN fabric_containers c ON c.id = l.container_id
-         LEFT JOIN LATERAL (SELECT * FROM fabric_inventory_audits a WHERE a.box_id = b.id AND a.status = 'closed'
-                             ORDER BY a.finished_at DESC LIMIT 1) la ON TRUE
-        ORDER BY c.code, l.sort_order, l.code`)).rows;
-    const cutoff = Date.now() - days * 86400000;
-    const audited = boxes.filter((b) => b.finished_at && new Date(b.finished_at).getTime() >= cutoff).length;
-    // Accuracy per week (last 12 weeks), for a small trend.
-    const weeks = (await client.query(
-      `SELECT to_char(date_trunc('week', finished_at), 'YYYY-MM-DD') AS week,
-              SUM(found)::int AS found, SUM(found + missing + extra + unknown)::int AS total, COUNT(*)::int AS audits
-         FROM fabric_inventory_audits WHERE status = 'closed' AND finished_at >= now() - interval '12 weeks'
-        GROUP BY 1 ORDER BY 1`)).rows.map((w) => ({ ...w, accuracy: w.total ? Math.round((w.found / w.total) * 1000) / 10 : null }));
-    res.json({
-      success: true, days,
-      totals: { ...tot, accuracy: denom ? Math.round((tot.found / denom) * 1000) / 10 : null },
-      coverage: { audited, boxes: boxes.length },
-      boxes, weeks,
-    });
-  }));
-
-  app.get(`${BASE}/audits`, authenticateToken, withClient(async (req, res, client) => {
-    const ok = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || "");
-    const where = [], params = [];
-    if (ok(req.query.from)) { params.push(req.query.from); where.push(`COALESCE(a.finished_at, a.started_at)::date >= $${params.length}`); }
-    if (ok(req.query.to)) { params.push(req.query.to); where.push(`COALESCE(a.finished_at, a.started_at)::date <= $${params.length}`); }
-    const st = ["open", "closed", "cancelled"].includes(req.query.status) ? req.query.status : null;
-    if (st) { params.push(st); where.push(`a.status = $${params.length}`); }
-    else where.push(`a.status <> 'cancelled'`);
-    const { rows } = await client.query(
-      `SELECT a.*, us.full_name AS started_by_name, uf.full_name AS finished_by_name,
-              (SELECT COUNT(*)::int FROM fabric_inventory_audit_items i WHERE i.audit_id = a.id AND i.result = 'found') AS found_now,
-              (SELECT COUNT(*)::int FROM fabric_inventory_audit_items i WHERE i.audit_id = a.id AND i.scanned_at IS NOT NULL) AS scanned_now
-         FROM fabric_inventory_audits a
-         LEFT JOIN users us ON us.id = a.started_by
-         LEFT JOIN users uf ON uf.id = a.finished_by
-        ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-        ORDER BY COALESCE(a.finished_at, a.started_at) DESC
-        LIMIT 1000`, params);
-    res.json({ success: true, audits: rows });
-  }));
-
-  app.get(`${BASE}/audits/:id`, authenticateToken, withClient(async (req, res, client) => {
-    const id = auditId(req);
-    const A = await auditRow(client, id);
-    if (!A) return fail(res, 404, "Auditoría no encontrada.");
-    // While open the expected list is not returned (blind count): only what was scanned.
-    const items = await auditItems(client, id, A.status === "open");
-    res.json({ success: true, audit: A, counts: await auditCounts(client, id), items });
-  }));
-
-  // ======================================================================
-  //  RETURN TO SUPPLIER
-  // ======================================================================
-
-  // Body: { ids, reason, reference }
-  app.post(`${BASE}/rolls/return-to-supplier`, authenticateToken, withClient(async (req, res, client) => {
-    const ids = idList(req.body?.ids);
-    const reason = str(req.body?.reason);
-    if (!ids.length) return fail(res, 400, "Seleccione al menos un rollo.");
-    if (!reason) return fail(res, 400, "Escriba el motivo de la devolución.");
-    const reference = str(req.body?.reference);
-    await client.query("BEGIN");
-    const { rows } = await client.query(
-      `UPDATE fabric_rolls
-          SET status = 'returned', out_at = now(), out_reason = $2, out_reference = $3, updated_at = now()
-        WHERE id = ANY($1::bigint[]) AND status IN ('in_stock','at_inspection')
-        RETURNING id, location_id`,
-      [ids, reason, reference]
-    );
-    for (const r of rows) {
-      await logMove(client, { rollId: r.id, type: "supplier_return", from: r.location_id, reference, reason, userId: req.user?.id });
-    }
-    await client.query("COMMIT");
-    res.json({ success: true, returned: rows.length, skipped: ids.length - rows.length });
-  }));
-
-  // ======================================================================
-  //  REPORTS + DASHBOARD
-  // ======================================================================
-
-  const MOVE_COLS = `
-    m.id AS movement_id, m.type, m.reference, m.reason, m.created_at AS moved_at,
-    u.full_name AS user_name,
-    COALESCE(lt.code, lf.code) AS location_code,
-    COALESCE(ct.code, cf.code) AS container_code,
-    COALESCE(m.to_box_code, m.from_box_code) AS box_code,
-    r.id AS roll_id, r.roll_no, r.po_number, r.supplier, r.supplier_code, r.yards, r.meters,
-    r.color, r.lot, r.width, r.width_unit, r.weight, r.weight_unit, r.weight_gsm, r.composition, r.fabric_item_number,
-    r.fabric_name, r.fabric_type, r.customer, r.item_sku_code, r.status, r.inspection_result,
-    to_char(r.arrival_date, 'YYYY-MM-DD') AS arrival_date`;
-  const MOVE_JOINS = `
-    FROM fabric_roll_movements m
-    JOIN fabric_rolls r ON r.id = m.roll_id
-    LEFT JOIN fabric_locations lt ON lt.id = m.to_location_id
-    LEFT JOIN fabric_containers ct ON ct.id = lt.container_id
-    LEFT JOIN fabric_locations lf ON lf.id = m.from_location_id
-    LEFT JOIN fabric_containers cf ON cf.id = lf.container_id
-    LEFT JOIN users u ON u.id = m.user_id`;
-
-  const dateRange = (req) => {
-    const today = new Date().toISOString().slice(0, 10);
-    const ok = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s || "");
-    const from = ok(req.query.from) ? req.query.from : today;
-    const to = ok(req.query.to) ? req.query.to : from;
-    return { from, to };
-  };
-
-  // Inbound: rolls received and stored, grouped by container in the summary.
-  app.get(`${BASE}/reports/inbound`, authenticateToken, withClient(async (req, res, client) => {
-    const { from, to } = dateRange(req);
-    const { rows } = await client.query(
-      `SELECT ${MOVE_COLS} ${MOVE_JOINS}
-        WHERE m.type = 'received' AND m.created_at::date BETWEEN $1 AND $2
-          AND NOT EXISTS (SELECT 1 FROM fabric_roll_movements u2
-                           WHERE u2.roll_id = m.roll_id AND u2.type = 'receive_undone' AND u2.created_at > m.created_at)
-        ORDER BY m.created_at DESC`,
-      [from, to]
-    );
-    // byContainer = per division (A–E); byBox = per container (F01…).
-    const byContainer = {};
-    const byBox = {};
-    for (const r of rows) {
-      const k = r.container_code || "—";
-      byContainer[k] = byContainer[k] || { container_code: k, rolls: 0, yards: 0, meters: 0 };
-      byContainer[k].rolls++;
-      byContainer[k].yards += Number(r.yards) || 0;
-      byContainer[k].meters += Number(r.meters) || 0;
-      const b = r.box_code || "Sin contenedor";
-      byBox[b] = byBox[b] || { box_code: b, location_code: r.location_code, rolls: 0, yards: 0, meters: 0 };
-      byBox[b].rolls++;
-      byBox[b].yards += Number(r.yards) || 0;
-      byBox[b].meters += Number(r.meters) || 0;
-    }
-    res.json({
-      success: true, from, to, rows,
-      totals: {
-        rolls: rows.length,
-        yards: rows.reduce((s, r) => s + (Number(r.yards) || 0), 0),
-        meters: rows.reduce((s, r) => s + (Number(r.meters) || 0), 0),
-      },
-      byContainer: Object.values(byContainer),
-      byBox: Object.values(byBox).sort((a, b) => b.rolls - a.rolls),
-    });
-  }));
-
-  // Outbound: sent to inspection and returned to supplier. ?type=inspection_out|supplier_return
-  app.get(`${BASE}/reports/outbound`, authenticateToken, withClient(async (req, res, client) => {
-    const { from, to } = dateRange(req);
-    const types = ["inspection_out", "supplier_return"].includes(req.query.type) ? [req.query.type] : ["inspection_out", "supplier_return"];
-    const { rows } = await client.query(
-      `SELECT ${MOVE_COLS} ${MOVE_JOINS}
-        WHERE m.type = ANY($3::text[]) AND m.created_at::date BETWEEN $1 AND $2
-        ORDER BY m.created_at DESC`,
-      [from, to, types]
-    );
-    const byType = {};
-    for (const r of rows) {
-      byType[r.type] = byType[r.type] || { type: r.type, rolls: 0, yards: 0, meters: 0 };
-      byType[r.type].rolls++;
-      byType[r.type].yards += Number(r.yards) || 0;
-      byType[r.type].meters += Number(r.meters) || 0;
-    }
-    res.json({
-      success: true, from, to, rows,
-      totals: {
-        rolls: rows.length,
-        yards: rows.reduce((s, r) => s + (Number(r.yards) || 0), 0),
-        meters: rows.reduce((s, r) => s + (Number(r.meters) || 0), 0),
-      },
-      byType: Object.values(byType),
-    });
-  }));
-
-  // ======================================================================
-  //  RECONCILIATION: requested from Skytex  vs  received (scanned)
-  // ======================================================================
-  // GET /reconciliation?days=60&po=
-  //   Scope: every roll requested from Skytex that is still pending, plus the
-  //   ones requested in the last `days` days (received or not).
-  //   • byPo        per PO: requested / received / pending / overdue
-  //   • pending     requested but not received yet (oldest arrival first)
-  //   • unrequested received in the warehouse WITHOUT a Skytex request
-  //                 (open = not reviewed yet; reviewed = with a note)
-  // A roll counts as received once it was scanned in (in_stock, at
-  // inspection or already returned to the supplier).
-  app.get(`${BASE}/reconciliation`, authenticateToken, withClient(async (req, res, client) => {
-    const days = Math.max(1, Math.min(3650, parseInt(req.query.days, 10) || 60));
-    const po = str(req.query.po);
-    const params = [days];
-    let poSql = "";
-    if (po) { params.push(po); poSql = ` AND COALESCE(r.po_number, 'Sin PO') = $${params.length}`; }
-    const scope = `r.source = 'skytex' AND r.status <> 'cancelled'
-                   AND (r.status IN ('requested','assigned') OR r.requested_at >= now() - make_interval(days => $1))${poSql}`;
-    const RECEIVED = `r.status IN ('arrived','temporary','in_stock','at_inspection','returned')`;
-
-    const byPo = await client.query(
-      `SELECT COALESCE(r.po_number, 'Sin PO') AS po_number,
-              COUNT(*)::int AS requested,
-              COUNT(*) FILTER (WHERE ${RECEIVED})::int AS received,
-              COUNT(*) FILTER (WHERE r.status IN ('requested','assigned'))::int AS pending,
-              COUNT(*) FILTER (WHERE r.status IN ('requested','assigned') AND r.arrival_date + ${TRANSIT_DAYS} < CURRENT_DATE)::int AS overdue,
-              COALESCE(SUM(r.yards), 0) AS yards_requested,
-              COALESCE(SUM(r.yards) FILTER (WHERE ${RECEIVED}), 0) AS yards_received,
-              MIN(r.arrival_date) FILTER (WHERE r.status IN ('requested','assigned')) AS next_arrival,
-              MAX(r.received_at) AS last_received_at,
-              MIN(r.requested_at) AS first_requested_at
-         FROM fabric_rolls r
-        WHERE ${scope}
-        GROUP BY 1
-        ORDER BY COUNT(*) FILTER (WHERE r.status IN ('requested','assigned')) DESC, MAX(r.requested_at) DESC`,
-      params
-    );
-    const pending = await client.query(
-      `${ROLL_SELECT}
-        WHERE ${scope} AND r.status IN ('requested','assigned')
-        ORDER BY r.arrival_date NULLS LAST, r.po_number, r.roll_no
-        LIMIT 2000`,
-      params
-    );
-    const unreq = await client.query(
-      `${ROLL_SELECT.replace("FROM fabric_rolls r", `,
-              ru.full_name AS received_by_name, rv.full_name AS reviewed_by_name
-         FROM fabric_rolls r
-         LEFT JOIN users ru ON ru.id = r.received_by
-         LEFT JOIN users rv ON rv.id = r.unrequested_reviewed_by`)}
-        WHERE r.source = 'scan' AND r.status <> 'cancelled'
-        ORDER BY (r.unrequested_reviewed_at IS NULL) DESC, r.received_at DESC NULLS LAST
-        LIMIT 1000`
-    );
-    const rows = byPo.rows.map((x) => ({
-      ...x, yards_requested: Number(x.yards_requested), yards_received: Number(x.yards_received),
-    }));
-    const sum = (k) => rows.reduce((a, x) => a + Number(x[k] || 0), 0);
-    const open = unreq.rows.filter((r) => !r.unrequested_reviewed_at);
-    res.json({
-      success: true, days, transitDays: TRANSIT_DAYS,
-      totals: {
-        requested: sum("requested"), received: sum("received"), pending: sum("pending"), overdue: sum("overdue"),
-        yardsRequested: sum("yards_requested"), yardsReceived: sum("yards_received"),
-        unrequested: open.length, unrequestedReviewed: unreq.rows.length - open.length,
-      },
-      byPo: rows,
-      pending: pending.rows,
-      unrequested: unreq.rows,
-    });
-  }));
-
-  // Mark a roll received without request as reviewed (with a note), or undo it.
-  // Body: { note, undo? }
-  app.post(`${BASE}/rolls/:id/review-unrequested`, authenticateToken, withClient(async (req, res, client) => {
-    const undo = req.body?.undo === true;
-    const note = str(req.body?.note);
-    if (!undo && !note) return fail(res, 400, "Escriba qué se revisó (por ejemplo: «Skytex confirma que pertenece a la PO 1218108»).");
-    const { rows } = await client.query(
-      `UPDATE fabric_rolls
-          SET unrequested_reviewed_at = CASE WHEN $2 THEN NULL ELSE now() END,
-              unrequested_reviewed_by = CASE WHEN $2 THEN NULL ELSE $3::bigint END,
-              unrequested_note        = CASE WHEN $2 THEN NULL ELSE $4 END,
-              updated_at = now()
-        WHERE id = $1 AND source = 'scan'
-        RETURNING id`,
-      [req.params.id, undo, req.user?.id ?? null, note || null]
-    );
-    if (!rows.length) return fail(res, 404, "Rollo no encontrado o ya fue solicitado a Skytex.");
-    res.json({ success: true });
-  }));
-
-  app.get(`${BASE}/dashboard`, authenticateToken, withClient(async (req, res, client) => {
-    // One connection, so the queries run one after another.
-    const status = await client.query(
-      `SELECT status, COUNT(*)::int AS rolls, COALESCE(SUM(yards),0) AS yards, COALESCE(SUM(meters),0) AS meters
-         FROM fabric_rolls GROUP BY status`
-    );
-    const aging = await client.query(
-      `SELECT COUNT(*)::int AS rolls, COALESCE(SUM(yards),0) AS yards FROM fabric_rolls
-        WHERE status = 'in_stock' AND received_at <= now() - ($1 || ' days')::interval`,
-      [AGING_DAYS]
-    );
-    const insp = await client.query(
-      `SELECT COUNT(*)::int AS n FROM fabric_inspection_requests WHERE status IN ('open','partial')`
-    );
-    const today = await client.query(
-      `SELECT type, COUNT(*)::int AS n FROM fabric_roll_movements
-        WHERE created_at::date = CURRENT_DATE AND type IN ('received','inspection_out','supplier_return')
-        GROUP BY type`
-    );
-    const recon = await client.query(
-      `SELECT COUNT(*) FILTER (WHERE source = 'scan' AND status <> 'cancelled' AND unrequested_reviewed_at IS NULL)::int AS unrequested,
-              COUNT(*) FILTER (WHERE source = 'skytex' AND status IN ('requested','assigned')
-                                 AND arrival_date IS NOT NULL AND arrival_date + ${TRANSIT_DAYS} < CURRENT_DATE)::int AS overdue
-         FROM fabric_rolls`
-    );
-    // The flow on the dashboard: en Skytex (esperando llegada) → por escanear
-    // (packing list loaded) → en inventario → en inspección.
-    const flow = await client.query(
-      `SELECT COUNT(*) FILTER (WHERE status IN ('requested','assigned') AND list_origin IS NULL)::int     AS skytex_rolls,
-              COALESCE(SUM(yards) FILTER (WHERE status IN ('requested','assigned') AND list_origin IS NULL), 0) AS skytex_yards,
-              COUNT(*) FILTER (WHERE status IN ('requested','assigned') AND list_origin IS NOT NULL)::int AS to_scan_rolls,
-              COALESCE(SUM(yards) FILTER (WHERE status IN ('requested','assigned') AND list_origin IS NOT NULL), 0) AS to_scan_yards,
-              COUNT(*) FILTER (WHERE status IN ('arrived','temporary'))::int AS waiting_box_rolls,
-              COALESCE(SUM(yards) FILTER (WHERE status IN ('arrived','temporary')), 0) AS waiting_box_yards
-         FROM fabric_rolls`
-    );
-    const f = flow.rows[0];
-    const by = Object.fromEntries(status.rows.map((r) => [r.status, { rolls: r.rolls, yards: Number(r.yards), meters: Number(r.meters) }]));
-    const t = Object.fromEntries(today.rows.map((r) => [r.type, r.n]));
-    res.json({
-      success: true,
-      agingDays: AGING_DAYS,
-      dashboard: {
-        byStatus: by,
-        aging: { rolls: aging.rows[0].rolls, yards: Number(aging.rows[0].yards) },
-        openInspectionRequests: insp.rows[0].n,
-        today: { received: t.received || 0, toInspection: t.inspection_out || 0, returned: t.supplier_return || 0 },
-        unrequested: recon.rows[0].unrequested,
-        overdue: recon.rows[0].overdue,
-        flow: {
-          skytex: { rolls: f.skytex_rolls, yards: Number(f.skytex_yards) },
-          toScan: { rolls: f.to_scan_rolls, yards: Number(f.to_scan_yards) },
-          waitingBox: { rolls: f.waiting_box_rolls, yards: Number(f.waiting_box_yards) },
-        },
-      },
-    });
-  }));
+  return null;
 }
 
-registerFabricWarehouse.initSchema = initSchema;
-registerFabricWarehouse.normalizeRoll = normalizeRoll;
-registerFabricWarehouse.readImportSheet = readImportSheet;
-registerFabricWarehouse.parseRollScan = parseRollScan;
-registerFabricWarehouse.cleanScan = cleanScan;
-registerFabricWarehouse.labelCandidates = labelCandidates;
-registerFabricWarehouse.BOX_CODES = BOX_CODES;
-registerFabricWarehouse.FIELDS = FIELDS;
-registerFabricWarehouse.LIST_FORMATS = LIST_FORMATS;
-module.exports = registerFabricWarehouse;
+const FLOW_STEPS = [
+  { n: 1, label: "Lugar" },
+  { n: 2, label: "Contenedor" },
+  { n: 3, label: "Rollos" },
+];
+
+// The card with the three steps, the active container, the move prompt and the
+// scan input. `rollsLabel` = what step 3 does («guardar», «reservar»).
+export function ScanFlowCard({ f, containers = [], rollsVerb = "guardar", children }) {
+  const [pickOpen, setPickOpen] = useState(false);
+  const [testOpen, setTestOpen] = useState(false);
+  const { flow, step, prompt, note, busy } = f;
+  const B = flow.box;
+  const stored = Number(B?.stored || 0), reserved = Number(B?.reserved || 0), used = stored + reserved;
+  const cap = B?.capacity != null ? Number(B.capacity) : null;
+  const full = cap != null && used >= cap;
+  const nearlyFull = cap != null && used >= cap * 0.9;
+  const values = { 1: flow.spot?.code, 2: B?.code, 3: null };
+  const placeholder = step === 1 ? "Escanee el QR del lugar (A01)…"
+    : step === 2 ? `Escanee el QR del contenedor que está en ${flow.spot.code} (F01)…`
+    : `Escanee un rollo para ${rollsVerb} en ${B.code}…`;
+
+  return (
+    <Card className={cx("p-4 sm:p-5 space-y-4", step < 3 && "ring-2 ring-indigo-300")}>
+      {/* Steps */}
+      <ol className="flex items-center gap-1.5 sm:gap-2">
+        {FLOW_STEPS.map((s, i) => {
+          const done = step > s.n, current = step === s.n;
+          const clickable = (s.n === 1 && flow.spot) || (s.n === 2 && B);
+          return (
+            <li key={s.n} className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+              {i > 0 && <span className={cx("h-px w-3 sm:w-6", done || current ? "bg-indigo-300" : "bg-slate-200")} />}
+              <button
+                type="button"
+                disabled={!clickable}
+                onClick={() => (s.n === 1 ? f.reset() : f.rescanBox())}
+                title={clickable ? (s.n === 1 ? "Escanear otro lugar" : "Escanear otro contenedor") : undefined}
+                className={cx(
+                  "inline-flex items-center gap-1.5 rounded-full pl-1 pr-3 py-1 text-sm transition min-w-0",
+                  current ? "bg-indigo-600 text-white" : done ? "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200 hover:ring-emerald-400" : "bg-slate-100 text-slate-500"
+                )}
+              >
+                <span className={cx("w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0",
+                  current ? "bg-white/20" : done ? "bg-emerald-600 text-white" : "bg-white text-slate-400")}>
+                  {done ? <CheckCircle2 className="w-4 h-4" /> : s.n}
+                </span>
+                <span className="truncate">{done && values[s.n] ? <b className="font-mono">{values[s.n]}</b> : s.label}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+
+      {/* Where we are */}
+      {step === 1 && (
+        <div className="flex items-center gap-4">
+          <div className="w-14 h-14 rounded-2xl bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0"><MapPin className="w-7 h-7" /></div>
+          <div className="min-w-0">
+            <div className="text-lg font-semibold text-slate-900 leading-tight">Escanee el QR del lugar</div>
+            <div className="text-sm text-slate-500">La etiqueta del lugar en el patio, por ejemplo <b>A01</b>.</div>
+          </div>
+        </div>
+      )}
+      {step === 2 && (
+        <div className="flex items-center gap-4">
+          <div className="min-w-0 flex-1">
+            <div className="text-xs text-slate-500">Lugar · División {flow.spot.container_code || flow.spot.division_code}</div>
+            <div className="text-4xl font-bold tracking-tight text-slate-900 leading-none mt-1">{flow.spot.code}</div>
+            <div className="text-sm text-slate-600 mt-2">
+              Ahora escanee el contenedor que está aquí.
+              <span className="text-slate-400"> {flow.spot.box_code ? `Registrado: ${flow.spot.box_code}` : "No hay contenedor registrado en este lugar."}</span>
+            </div>
+          </div>
+        </div>
+      )}
+      {step === 3 && (
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+          <div>
+            <div className="text-xs text-slate-500 flex items-center gap-1"><Package className="w-3.5 h-3.5" /> Contenedor</div>
+            <div className="text-5xl font-bold tracking-tight text-slate-900 leading-none mt-1">{B.code}</div>
+            <div className="text-xs text-slate-500 mt-1">en {flow.spot.code} · División {flow.spot.container_code || flow.spot.division_code || B.division_code}</div>
+          </div>
+          <div className="flex-1 min-w-[160px]">
+            <div className="flex items-baseline justify-between">
+              <span className={cx("text-2xl font-semibold fab-tnum", full ? "text-red-600" : nearlyFull ? "text-amber-600" : "text-slate-900")}>
+                {used}{cap != null && <span className="text-base text-slate-400"> / {cap}</span>}
+              </span>
+              <span className="text-xs text-slate-500">{stored} guardados · {reserved} reservados</span>
+            </div>
+            {cap != null && <ProgressBar value={used} max={cap} tone={full ? "red" : nearlyFull ? "amber" : "emerald"} className="h-2.5 mt-1.5" />}
+            <div className="text-xs mt-1 text-slate-500">
+              {full ? <span className="text-red-600 font-medium">Contenedor lleno — escanee otro lugar y contenedor</span>
+                : cap != null ? `Caben ${cap - used} más${nearlyFull ? " — casi lleno" : ""}` : "Sin límite de rollos"}
+            </div>
+          </div>
+          <button onClick={f.reset} className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100" aria-label="Terminar con este contenedor" title="Terminar con este contenedor">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+      )}
+
+      {/* The scanned container is not registered on this spot */}
+      {prompt && (
+        <div className="rounded-xl bg-amber-50 ring-1 ring-amber-300 p-4 fab-pop" role="alert">
+          <div className="flex items-start gap-2 text-amber-900">
+            <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+            <div className="text-sm">
+              <div className="font-semibold text-base">
+                {prompt.isNew ? `${prompt.code} no está registrado` : prompt.from ? `${prompt.code} estaba registrado en ${prompt.from}` : `${prompt.code} no tenía lugar registrado${prompt.rolls ? ` y tiene ${prompt.rolls} rollo(s)` : ""}`}
+              </div>
+              <div className="mt-0.5">
+                ¿{prompt.isNew ? "Registrarlo" : "Registrar que ahora está"} en <b>{flow.spot.code}</b>?
+                {!prompt.isNew && prompt.rolls > 0 && <> Sus {prompt.rolls} rollo(s) se mueven con él.</>}
+                {prompt.displaced && <> <b>{prompt.displaced}</b>, que estaba registrado aquí, quedará sin lugar hasta que lo escanee donde está.</>}
+              </div>
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <Button size="sm" loading={busy} onClick={f.confirmPrompt}>Sí, {prompt.code} está en {flow.spot.code}</Button>
+            <Button size="sm" variant="secondary" onClick={f.cancelPrompt}>No, volver a escanear</Button>
+          </div>
+        </div>
+      )}
+
+      {note && !prompt && (
+        <div key={note.n} role="status" aria-live="polite"
+          className={cx("rounded-lg px-3 py-2 text-sm fab-pop",
+            note.kind === "ok" && "bg-emerald-50 text-emerald-800",
+            note.kind === "warn" && "bg-amber-50 text-amber-800",
+            note.kind === "err" && "bg-red-600 text-white font-medium")}>
+          {note.text}
+        </div>
+      )}
+
+      <div className="text-xs font-semibold text-slate-500 flex items-center gap-1.5">
+        {step === 3 ? <>Paso 3 · Escanee los rollos (hasta {MAX_BATCH}) y después guárdelos juntos</> : step === 2 ? <>Paso 2 · Escanee el contenedor</> : <>Paso 1 · Escanee el lugar</>}
+      </div>
+      <ScanBox onScan={f.scan} busy={busy} size="lg" pda placeholder={placeholder} />
+
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+        {children}
+        <button onClick={() => setPickOpen((v) => !v)} className="text-indigo-600 hover:text-indigo-800">¿La etiqueta no se lee? Elegir contenedor</button>
+        <button onClick={() => setTestOpen(true)} className="text-slate-500 hover:text-slate-800">Probar escáner</button>
+        {pickOpen && (
+          <LocationPicker
+            containers={containers}
+            value={B?.id}
+            onChange={(id) => { const p = pickFromContainers(containers, id); if (p) { f.choose(p.spot, p.box); setPickOpen(false); } }}
+          />
+        )}
+      </div>
+      <ScanTester open={testOpen} onClose={() => setTestOpen(false)} expect={f.step === 2 ? "box" : undefined} />
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Scan 1–40 rolls into a list, check it, then save them all together.
+// The list survives a page refresh (sessionStorage) and belongs to the
+// container it was scanned for.
+// ---------------------------------------------------------------------------
+export const MAX_BATCH = 40;
+
+export function useRollBatch(storageKey) {
+  const [batch, setBatch] = useState(() => {
+    try { return JSON.parse(sessionStorage.getItem(storageKey)) || { boxId: null, items: [] }; } catch { return { boxId: null, items: [] }; }
+  });
+  useEffect(() => {
+    try { batch.items.length ? sessionStorage.setItem(storageKey, JSON.stringify(batch)) : sessionStorage.removeItem(storageKey); } catch { /* */ }
+  }, [batch, storageKey]);
+  const add = useCallback((boxId, item) => setBatch((b) => ({ boxId, items: [item, ...b.items] })), []);
+  const remove = useCallback((raw) => setBatch((b) => ({ ...b, items: b.items.filter((x) => x.raw !== raw) })), []);
+  const clear = useCallback(() => setBatch({ boxId: null, items: [] }), []);
+  const markErrors = useCallback((results = []) => {
+    const byRaw = new Map(results.map((r) => [r.raw, r]));
+    setBatch((b) => ({ ...b, items: b.items.map((x) => ({ ...x, error: byRaw.get(x.raw)?.error || null })) }));
+  }, []);
+  return { boxId: batch.boxId, items: batch.items, add, remove, clear, markErrors };
+}
+
+// Decides whether a checked roll can join the list. Returns an error text or null.
+// takesSpace: false when the roll is already counted in this container (reserved there).
+export function batchProblem({ items, roll, box, takesSpace = true }) {
+  if (items.length >= MAX_BATCH) return `La lista ya tiene ${MAX_BATCH} rollos. Guárdelos antes de escanear más.`;
+  if (items.some((x) => (roll.id && String(x.roll?.id) === String(roll.id)) || x.roll?.roll_no === roll.roll_no)) {
+    return `${roll.roll_no} ya está en la lista.`;
+  }
+  if (box?.capacity != null) {
+    const used = Number(box.stored || 0) + Number(box.reserved || 0);
+    const adding = items.filter((x) => x.takesSpace !== false).length + (takesSpace ? 1 : 0);
+    if (used + adding > Number(box.capacity)) return `${box.code} solo tiene espacio para ${Math.max(0, box.capacity - used)} rollo(s) más.`;
+  }
+  return null;
+}
+
+export function BatchCard({ items, boxCode, verb = "Guardar", busy, onSave, onRemove, onClear, openRoll }) {
+  const yards = items.reduce((s, x) => s + (Number(x.roll?.yards) || 0), 0);
+  const errors = items.filter((x) => x.error).length;
+  return (
+    <Card className={cx("overflow-hidden", items.length > 0 && "ring-2 ring-indigo-300")}>
+      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 flex flex-wrap items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-semibold text-slate-900">Escaneados para {verb.toLowerCase()} en {boxCode}</div>
+          <div className="text-xs text-slate-500 fab-tnum">
+            {items.length} de {MAX_BATCH} · {num(yards, 1)} yd{errors ? <span className="text-red-600 font-medium"> · {errors} con problema</span> : ""}
+          </div>
+        </div>
+        <div className="w-24"><ProgressBar value={items.length} max={MAX_BATCH} tone={items.length >= MAX_BATCH ? "amber" : "indigo"} className="h-2" /></div>
+      </div>
+      {items.length === 0 ? (
+        <div className="px-5 py-6 text-sm text-slate-400 text-center">Escanee de 1 a {MAX_BATCH} rollos; aparecerán aquí y se guardan juntos.</div>
+      ) : (
+        <ul className="divide-y divide-slate-100 max-h-[45vh] overflow-y-auto">
+          {items.map((x, i) => (
+            <li key={x.raw} className={cx("px-4 sm:px-5 py-2.5 flex items-center gap-3", x.error && "bg-red-50")}>
+              <span className="w-6 text-xs text-slate-400 fab-tnum text-right">{items.length - i}</span>
+              <button onClick={() => openRoll?.(x.roll)} className="min-w-0 flex-1 text-left">
+                <div className="font-mono text-sm font-semibold text-slate-900 truncate">{x.roll?.roll_no || x.raw}</div>
+                <div className={cx("text-xs truncate", x.error ? "text-red-600 font-medium" : "text-slate-500")}>
+                  {x.error || [x.roll?.fabric_name, x.roll?.color, x.roll?.po_number && `PO ${x.roll.po_number}`].filter(Boolean).join(" · ") || "Datos de Skytex pendientes"}
+                </div>
+              </button>
+              {x.note && !x.error && <Pill tone="amber">{x.note}</Pill>}
+              <span className="text-sm text-slate-600 fab-tnum w-14 text-right">{num(x.roll?.yards, 1)}</span>
+              <button onClick={() => onRemove(x.raw)} className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50" aria-label={`Quitar ${x.roll?.roll_no || x.raw} de la lista`}>
+                <X className="w-4 h-4" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {items.length > 0 && (
+        <div className="px-4 sm:px-5 py-3 border-t border-slate-100 flex flex-wrap items-center gap-2 bg-slate-50/60">
+          <Button size="lg" icon={CheckCircle2} loading={busy} onClick={onSave} className="flex-1 sm:flex-none">
+            {verb} {items.length} rollo(s) en {boxCode}
+          </Button>
+          <Button variant="secondary" disabled={busy} onClick={onClear}>Vaciar lista</Button>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// «Probar escáner»: shows exactly what the PDA sends (characters, the key that
+// ends the scan, speed) and what the system understands it is. Saves nothing.
+// ---------------------------------------------------------------------------
+const SHOW_CTRL = { "\t": "⇥", "\r": "␍", "\n": "␤", "\u001d": "␝", "\u001e": "␞", "\u0004": "␄" };
+const showRaw = (s) => Array.from(s).map((ch) => SHOW_CTRL[ch] || (ch.charCodeAt(0) < 32 ? `[${ch.charCodeAt(0)}]` : ch)).join("");
+
+export function ScanTester({ open, onClose, expect }) {
+  const [shown, setShown] = useState("");
+  const [result, setResult] = useState(null);
+  const [waiting, setWaiting] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const ref = useRef(null);
+  const timer = useRef(0);
+  const chunks = useRef([]);     // { text, t, via: "tecla" | "de una vez" }
+
+  useEffect(() => {
+    if (!open) return undefined;
+    chunks.current = []; setShown(""); setResult(null); setElapsed(0);
+    setTimeout(() => ref.current?.focus(), 50);
+    const t0 = Date.now();
+    const h = setInterval(() => setElapsed(Math.floor((Date.now() - t0) / 1000)), 1000);
+    return () => clearInterval(h);
+  }, [open]);
+
+  const finish = async (endKey) => {
+    clearTimeout(timer.current);
+    const cs = chunks.current;
+    if (!cs.length) return;
+    chunks.current = [];
+    const raw = cs.map((c) => c.text).join("");
+    const keys = cs.filter((c) => c.via === "tecla");
+    const gaps = keys.slice(1).map((k, i) => k.t - keys[i].t);
+    const avg = gaps.length ? Math.round(gaps.reduce((x, y) => x + y, 0) / gaps.length) : null;
+    const how = cs.some((c) => c.via === "de una vez") ? "insert" : "keys";
+    setShown("");
+    setWaiting(true);
+    let srv = null;
+    try { srv = await post("/scan-test", { raw, expect }); } catch (e) { srv = { error: e.message }; }
+    setWaiting(false);
+    setResult({ raw, endKey, avg, n: raw.length, how, srv });
+  };
+  const later = () => { clearTimeout(timer.current); timer.current = setTimeout(() => finish(null), 400); };
+
+  // Key by key (keyboard mode)
+  const onKeyDown = (e) => {
+    if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return finish(e.key); }
+    if (e.key.length !== 1) return;    // Android IME sends "Unidentified": handled in onChange
+    e.preventDefault();
+    chunks.current.push({ text: e.key, t: Date.now(), via: "tecla" });
+    setShown(chunks.current.map((c) => c.text).join(""));
+    later();
+  };
+  // Inserted text (fill / direct-input mode, or keys delivered through the on-screen keyboard)
+  const onChange = (e) => {
+    const v = e.target.value;
+    const before = chunks.current.map((c) => c.text).join("");
+    if (v.length > before.length && v.startsWith(before)) {
+      const add = v.slice(before.length);
+      chunks.current.push({ text: add, t: Date.now(), via: add.length > 1 ? "de una vez" : "tecla" });
+    } else if (v !== before) {
+      chunks.current = [{ text: v, t: Date.now(), via: "de una vez" }];
+    }
+    setShown(v);
+    later();
+  };
+
+  const srv = result?.srv;
+  const meaning = !srv ? null
+    : srv.error ? { tone: "err", text: srv.error }
+    : srv.kind === "location" ? { tone: "ok", text: `Lugar ${srv.location.code}${srv.location.box_code ? ` (contenedor registrado: ${srv.location.box_code})` : " (sin contenedor registrado)"}` }
+    : srv.kind === "box" ? { tone: "ok", text: `Contenedor ${srv.box.code}${srv.box.location_code ? ` en ${srv.box.location_code}` : " (sin lugar registrado)"}` }
+    : srv.kind === "invalid_box" ? { tone: "err", text: srv.invalid }
+    : srv.kind === "roll" ? { tone: srv.roll.found ? "ok" : "warn", text: `Rollo ${srv.roll.roll_no}${srv.roll.found ? ` (${srv.roll.status})` : " — no está en ninguna solicitud a Skytex"}` }
+    : { tone: "err", text: `No se reconoce «${srv.cleaned}» como lugar, contenedor ni rollo.` };
+
+  return (
+    <Modal open={open} onClose={onClose} title="Probar escáner" size="lg"
+      footer={<Button variant="secondary" onClick={onClose}>Cerrar</Button>}>
+      <div className="space-y-4">
+        <div className="text-sm text-slate-600">Escanee aquí una etiqueta (lugar, contenedor o rollo). Se muestra exactamente lo que envía la PDA. No se guarda nada.</div>
+        <input
+          ref={ref}
+          onKeyDown={onKeyDown}
+          value={shown}
+          onChange={onChange}
+          inputMode="none"
+          className={cx(inputCls, "w-full font-mono text-lg")}
+          placeholder="Esperando el escaneo…"
+          aria-label="Prueba de escaneo"
+        />
+
+        {!result && !shown && elapsed >= 6 && (
+          <Banner kind="warn">
+            <div className="font-semibold">No llega nada de la PDA.</div>
+            <ul className="mt-1 list-disc pl-5 space-y-0.5">
+              <li>En la app de ajustes del escáner, el modo de salida debe ser <b>teclado</b> o <b>rellenar / introducir en el campo</b> (Keyboard, Keystroke, Fill, Direct input, 键盘输出 / 直接填充), no «Broadcast / Intent / API / 广播».</li>
+              <li>Si los rollos sí se leen pero el QR no: el lector puede ser <b>solo 1D (láser)</b> o tener el <b>QR desactivado</b>. Active «QR Code» en la configuración del escáner (Symbologies / Códigos).</li>
+              <li>Toque esta caja antes de escanear para que tenga el foco.</li>
+            </ul>
+          </Banner>
+        )}
+
+        {waiting && <div className="text-sm text-slate-500">Revisando…</div>}
+
+        {result && (
+          <div className="rounded-xl ring-1 ring-slate-200 divide-y divide-slate-100 text-sm">
+            <div className="px-4 py-2.5 flex gap-3"><span className="w-36 text-slate-500 flex-shrink-0">Lo que llegó</span><span className="font-mono break-all text-slate-900">{showRaw(result.raw) || "(vacío)"}</span></div>
+            <div className="px-4 py-2.5 flex gap-3"><span className="w-36 text-slate-500 flex-shrink-0">Caracteres</span><span>{result.n}</span></div>
+            <div className="px-4 py-2.5 flex gap-3">
+              <span className="w-36 text-slate-500 flex-shrink-0">Cómo llega</span>
+              <span>{result.how === "insert" ? "Todo de una vez (modo «rellenar») ✓" : "Tecla por tecla (modo teclado) ✓"}</span>
+            </div>
+            <div className="px-4 py-2.5 flex gap-3">
+              <span className="w-36 text-slate-500 flex-shrink-0">Termina con</span>
+              <span>{result.endKey === "Enter" ? "Enter ✓" : result.endKey === "Tab" ? "Tab ✓ (también funciona)" : "Nada — funciona igual, la pantalla lo detecta por la pausa"}</span>
+            </div>
+            <div className="px-4 py-2.5 flex gap-3">
+              <span className="w-36 text-slate-500 flex-shrink-0">Velocidad</span>
+              <span>{result.how === "insert" ? "Instantáneo" : result.avg == null ? "—" : `${result.avg} ms entre caracteres ${result.avg <= 45 ? "(escáner)" : "(parece escrito a mano)"}`}</span>
+            </div>
+            {srv?.cleaned && srv.cleaned !== result.raw && (
+              <div className="px-4 py-2.5 flex gap-3"><span className="w-36 text-slate-500 flex-shrink-0">Limpio</span><span className="font-mono">{srv.cleaned}</span></div>
+            )}
+            <div className={cx("px-4 py-3 flex gap-3 font-medium",
+              meaning?.tone === "ok" ? "bg-emerald-50 text-emerald-800" : meaning?.tone === "warn" ? "bg-amber-50 text-amber-800" : "bg-red-50 text-red-700")}>
+              <span className="w-36 flex-shrink-0 font-normal opacity-80">El sistema entiende</span>
+              <span>{meaning?.text}</span>
+            </div>
+          </div>
+        )}
+        {result && <div className="text-xs text-slate-500">Escanee otra etiqueta para probarla.</div>}
+      </div>
+    </Modal>
+  );
+}
