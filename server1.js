@@ -883,6 +883,8 @@ const RESTRICTED_ROLES = {
     { method: "POST", path: /^\/api\/fabric-warehouse\/control-internal\/today\/(start|audit)$/ },
     { method: "GET",  path: /^\/api\/fabric-warehouse\/audits(\/summary|\/\d+)?$/ },
     { method: "POST", path: /^\/api\/fabric-warehouse\/audits(\/\d+\/(scan|finish|cancel))?$/ },
+        // Auditoría espontánea › Por contenedor: side panel with the rolls of a container (read only)
+    { method: "GET",  path: /^\/api\/fabric-warehouse\/boxes\/\d+\/rolls$/ },
   ],
 };
 
