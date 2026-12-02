@@ -1004,6 +1004,9 @@ async function initSchema({ pool, setSchema }) {
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_kind ON fabric_inventory_audits(kind, finished_at);");
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_ci_task ON fabric_inventory_audits(ci_task_id);");
     await client.query("CREATE INDEX IF NOT EXISTS idx_ci_task_items_task ON ci_daily_task_items(task_id);");
+    // Optional physical position of a location in its rack (CEO container view).
+    await client.query("ALTER TABLE fabric_locations ADD COLUMN IF NOT EXISTS rack_level INT;");
+    await client.query("ALTER TABLE fabric_locations ADD COLUMN IF NOT EXISTS rack_slot INT;");
 
     // Audit names: AR-00001 (daily recurring task) and AE-00001 (spontaneous audit).
     await client.query("CREATE SEQUENCE IF NOT EXISTS ci_recurrent_code_seq;");
@@ -3711,6 +3714,8 @@ function registerFabricWarehouse(app, deps) {
   //                                           container of today's task
   //   GET  /control-internal/history?days=30  past tasks + totals (control interno: own;
   //                                           master / admin: everyone)
+  //   GET  /control-internal/rack             racks: every location with its container
+  //                                           and last audits (CEO container view)
   // Task status: pending → in_progress → completed (all containers audited in time)
   //                                    → expired   (time over; open audits cancelled)
 
@@ -3950,6 +3955,66 @@ function registerFabricWarehouse(app, deps) {
         spontaneous: { ...spont, accuracy: spont.counted ? Math.round((spont.found / spont.counted) * 1000) / 10 : null },
       },
     });
+  }));
+
+  // ----------------------------------------------------------------------
+  //  GET /control-internal/rack — racks for the CEO's container view
+  // ----------------------------------------------------------------------
+  // Every division as a rack: each location is a cell (level 1 = floor, counted up;
+  // slot 1 = left), with its container, rolls and last audits, so the screen can show
+  // which container is above or below another.
+  // Position: fabric_locations.rack_level / rack_slot when set; otherwise the locations
+  // of the division, in their order (sort_order, code), fill each column from the top
+  // down, CI_RACK_LEVELS (default 2) per column: A01 up, A02 down, A03 up, A04 down…
+  const CI_RACK_LEVELS = Math.max(1, Math.min(12, parseInt(process.env.CI_RACK_LEVELS, 10) || 2));
+
+  app.get(`${BASE}/control-internal/rack`, authenticateToken, withClient(async (req, res, client) => {
+    if (!CI_ROLES.includes(req.user?.role)) return fail(res, 403, "Sin acceso a control interno.");
+    const rows = (await client.query(
+      `SELECT l.id AS location_id, l.code AS location_code, l.rack_level, l.rack_slot,
+              c.id AS division_id, c.code AS division_code, c.name AS division_name,
+              b.id AS box_id, b.code AS box_code,
+              (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS stored,
+              (SELECT COALESCE(SUM(r.yards), 0) FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS yards,
+              la.id AS audit_id, la.audit_code, la.kind AS audit_kind, la.accuracy, la.finished_at,
+              la.missing, la.extra, la.unknown,
+              ci.id AS ci_audit_id, ci.audit_code AS ci_audit_code, ci.kind AS ci_kind,
+              ci.accuracy AS ci_accuracy, ci.finished_at AS ci_finished_at,
+              (SELECT COUNT(*)::int FROM fabric_inventory_audits x
+                WHERE x.box_id = b.id AND x.status = 'closed' AND x.kind IN ('recurrente', 'espontanea')
+                  AND x.finished_at >= now() - interval '90 days') AS ci_audits_90
+         FROM fabric_locations l
+         JOIN fabric_containers c ON c.id = l.container_id
+         LEFT JOIN LATERAL (SELECT * FROM fabric_boxes bx WHERE bx.location_id = l.id AND bx.is_active
+                             ORDER BY bx.id LIMIT 1) b ON TRUE
+         LEFT JOIN LATERAL (SELECT * FROM fabric_inventory_audits a WHERE a.box_id = b.id AND a.status = 'closed'
+                             ORDER BY a.finished_at DESC LIMIT 1) la ON TRUE
+         LEFT JOIN LATERAL (SELECT * FROM fabric_inventory_audits a WHERE a.box_id = b.id AND a.status = 'closed'
+                               AND a.kind IN ('recurrente', 'espontanea')
+                             ORDER BY a.finished_at DESC LIMIT 1) ci ON TRUE
+        WHERE c.is_active
+        ORDER BY c.code, l.sort_order, l.code`)).rows;
+
+    const divisions = [];
+    const byId = new Map();
+    for (const r of rows) {
+      let d = byId.get(r.division_id);
+      if (!d) {
+        d = { id: r.division_id, code: r.division_code, name: r.division_name, cells: [] };
+        byId.set(r.division_id, d); divisions.push(d);
+      }
+      d.cells.push(r);
+    }
+    for (const d of divisions) {
+      let i = 0;
+      for (const cell of d.cells) {
+        if (cell.rack_level && cell.rack_slot) { cell.level = cell.rack_level; cell.slot = cell.rack_slot; }
+        else { cell.level = CI_RACK_LEVELS - (i % CI_RACK_LEVELS); cell.slot = Math.floor(i / CI_RACK_LEVELS) + 1; i += 1; }
+      }
+      d.levels = Math.max(CI_RACK_LEVELS, ...d.cells.map((c) => c.level));
+      d.slots = Math.max(1, ...d.cells.map((c) => c.slot));
+    }
+    res.json({ success: true, levels: CI_RACK_LEVELS, divisions });
   }));
 
   // ======================================================================
