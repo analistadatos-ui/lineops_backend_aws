@@ -876,10 +876,10 @@ const RESTRICTED_ROLES = {
     { method: "GET",  path: /^\/api\/supervisor\/line-performance$/ },
     { method: "GET",  path: /^\/api\/supervisor\/assignments$/ },
   ],
-   control_internal: [
+    control_internal: [
     { method: "GET",  path: /^\/api\/me$/ },
     { method: "POST", path: /^\/api\/refresh-token$/ },
-    { method: "GET",  path: /^\/api\/fabric-warehouse\/control-internal\/(today|history)$/ },
+    { method: "GET",  path: /^\/api\/fabric-warehouse\/control-internal\/(today|history|rack)$/ },
     { method: "POST", path: /^\/api\/fabric-warehouse\/control-internal\/today\/(start|audit)$/ },
     { method: "GET",  path: /^\/api\/fabric-warehouse\/audits(\/summary|\/\d+)?$/ },
     { method: "POST", path: /^\/api\/fabric-warehouse\/audits(\/\d+\/(scan|finish|cancel))?$/ },
