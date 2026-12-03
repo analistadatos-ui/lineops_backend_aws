@@ -1004,6 +1004,12 @@ async function initSchema({ pool, setSchema }) {
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_kind ON fabric_inventory_audits(kind, finished_at);");
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_ci_task ON fabric_inventory_audits(ci_task_id);");
     await client.query("CREATE INDEX IF NOT EXISTS idx_ci_task_items_task ON ci_daily_task_items(task_id);");
+    // Roll end labels (one-time relabeling) and count-by-color audits.
+    await client.query("ALTER TABLE fabric_boxes ADD COLUMN IF NOT EXISTS end_labeled_at TIMESTAMPTZ;");
+    await client.query("ALTER TABLE fabric_boxes ADD COLUMN IF NOT EXISTS end_labeled_by BIGINT;");
+    await client.query("ALTER TABLE fabric_inventory_audits ADD COLUMN IF NOT EXISTS color_counts JSONB;");
+    await client.query("ALTER TABLE fabric_inventory_audit_items ADD COLUMN IF NOT EXISTS counted BOOLEAN NOT NULL DEFAULT FALSE;");
+    await client.query("ALTER TABLE fabric_inventory_audit_items ADD COLUMN IF NOT EXISTS count_color VARCHAR(80);");
     // Optional physical position of a location in its rack (CEO container view).
     await client.query("ALTER TABLE fabric_locations ADD COLUMN IF NOT EXISTS rack_level INT;");
     await client.query("ALTER TABLE fabric_locations ADD COLUMN IF NOT EXISTS rack_slot INT;");
@@ -1011,6 +1017,7 @@ async function initSchema({ pool, setSchema }) {
     // Audit names: AR-00001 (daily recurring task) and AE-00001 (spontaneous audit).
     await client.query("CREATE SEQUENCE IF NOT EXISTS ci_recurrent_code_seq;");
     await client.query("CREATE SEQUENCE IF NOT EXISTS ci_spontaneous_code_seq;");
+    await client.query("CREATE SEQUENCE IF NOT EXISTS ci_relabel_code_seq;");
     await client.query("ALTER TABLE ci_daily_tasks ADD COLUMN IF NOT EXISTS code VARCHAR(20);");
     await client.query("ALTER TABLE fabric_inventory_audits ADD COLUMN IF NOT EXISTS audit_code VARCHAR(20);");
     await client.query("CREATE INDEX IF NOT EXISTS idx_fabric_inv_audits_code ON fabric_inventory_audits(audit_code);");
@@ -3416,7 +3423,8 @@ function registerFabricWarehouse(app, deps) {
             COUNT(*) FILTER (WHERE scanned_at IS NOT NULL)::int         AS scanned
        FROM fabric_inventory_audit_items WHERE audit_id = $1`, [id])).rows[0];
   const auditRow = async (client, id) => (await client.query(
-    `SELECT a.*, us.full_name AS started_by_name, uf.full_name AS finished_by_name
+    `SELECT a.*, us.full_name AS started_by_name, uf.full_name AS finished_by_name,
+            (SELECT bx.end_labeled_at FROM fabric_boxes bx WHERE bx.id = a.box_id) AS box_end_labeled_at
        FROM fabric_inventory_audits a
        LEFT JOIN users us ON us.id = a.started_by
        LEFT JOIN users uf ON uf.id = a.finished_by
@@ -3436,6 +3444,62 @@ function registerFabricWarehouse(app, deps) {
   // Roles that run control interno audits (espontánea) and see its reports.
   const CI_ROLES = ["control_internal", "master", "admin"];
   const isCI = (req) => req.user?.role === "control_internal";
+
+  // ---- Blind count for control interno -----------------------------------------
+  // While an audit is open, control interno never learns how many or which rolls the
+  // container should have: every answer to its requests drops the expected totals.
+  // (A relabeling audit keeps them: the auditor already has the sticker sheet.)
+  const CI_RELABEL_DAYS = 3;      // after auditing a container, days to relabel it
+  const CI_MOVED_DAYS = 7;        // «recently moved» window when the container has no earlier audit
+  const CI_SPOT_CHECK = 3;        // single-color containers: rolls to pull and scan
+  const hideExpected = (body) => {
+    if (!body || typeof body !== "object") return body;
+    const openAudit = (a) => a && a.status === "open" && a.kind !== "reetiquetado";
+    const strip = (o, keys) => { if (o) keys.forEach((k) => { delete o[k]; }); };
+    if (openAudit(body.audit)) strip(body.audit, ["expected", "yards_expected"]);
+    if (body.counts && (!body.audit || openAudit(body.audit)) && !body.relabel) strip(body.counts, ["expected", "pending"]);
+    if (Array.isArray(body.audits)) body.audits.forEach((a) => { if (openAudit(a)) strip(a, ["expected", "yards_expected"]); });
+    if (body.task && Array.isArray(body.items)) {
+      body.items.forEach((i) => { if (i.audit_status !== "closed") strip(i, ["expected", "found", "missing", "extra", "unknown"]); });
+    }
+    return body;
+  };
+  app.use([`${BASE}/audits`, `${BASE}/control-internal`, `${BASE}/roll-labels`], (req, res, next) => {
+    const json = res.json.bind(res);
+    res.json = (body) => json(isCI(req) ? hideExpected(body) : body);
+    next();
+  });
+  // Containers this user finished auditing in the last CI_RELABEL_DAYS days: the only
+  // ones control interno may relabel, and the only ones whose roll count it can see.
+  const myRecentAudited = async (client, userId) => new Set((await client.query(
+    `SELECT DISTINCT box_id FROM fabric_inventory_audits
+      WHERE status = 'closed' AND kind <> 'reetiquetado' AND COALESCE(finished_by, started_by) = $1
+        AND finished_at >= now() - ($2 || ' days')::interval`, [userId || 0, String(CI_RELABEL_DAYS)])).rows
+    .map((r) => String(r.box_id)));
+  // Control interno opens only its own audits.
+  const notMine = (req, A) => isCI(req) && !!A && String(A.started_by) !== String(req.user.id)
+    && String(A.finished_by || "") !== String(req.user.id);
+
+  // Rolls moved INTO the audited container (one by one, not with the whole container)
+  // after its last closed audit — or in the last CI_MOVED_DAYS days if it was never
+  // audited — before this audit started, and still there. Scanned, never counted.
+  async function movedRolls(client, A) {
+    return (await client.query(
+      `WITH cut AS (
+         SELECT GREATEST(
+                  COALESCE((SELECT MAX(p.finished_at) FROM fabric_inventory_audits p
+                             WHERE p.box_id = $1 AND p.status = 'closed' AND p.id <> $2 AND p.finished_at <= $3), '-infinity'),
+                  $3::timestamptz - ($4 || ' days')::interval) AS since)
+       SELECT r.id AS roll_id, r.roll_no, r.color, r.fabric_name, m.moved_at,
+              EXISTS (SELECT 1 FROM fabric_inventory_audit_items i
+                       WHERE i.audit_id = $2 AND i.roll_id = r.id AND i.scanned_at IS NOT NULL) AS scanned
+         FROM fabric_rolls r
+         JOIN LATERAL (SELECT MAX(mv.created_at) AS moved_at FROM fabric_roll_movements mv, cut
+                        WHERE mv.roll_id = r.id AND UPPER(mv.to_box_code) = UPPER($5) AND mv.type <> 'box_moved'
+                          AND mv.created_at > cut.since AND mv.created_at <= $3) m ON m.moved_at IS NOT NULL
+        WHERE r.box_id = $1 AND r.status = 'in_stock'
+        ORDER BY m.moved_at DESC`, [A.box_id, A.id, A.started_at, String(CI_MOVED_DAYS), A.box_code])).rows;
+  }
 
   // Create (or resume) the audit of container B. Resumes only an open audit of the
   // same kind (and, for control interno, of the same user / task), so a warehouse
@@ -3459,6 +3523,7 @@ function registerFabricWarehouse(app, deps) {
       `INSERT INTO fabric_inventory_audits(box_id, box_code, location_id, location_code, container_code, started_by, kind, ci_task_id, audit_code)
        VALUES ($1,$2,$3,$4,$5,$6,$7::varchar,$8,
                CASE WHEN $7::varchar = 'espontanea' THEN 'AE-' || lpad(nextval('ci_spontaneous_code_seq')::text, 5, '0')
+                    WHEN $7::varchar = 'reetiquetado' THEN 'RE-' || lpad(nextval('ci_relabel_code_seq')::text, 5, '0')
                     WHEN $8::bigint IS NOT NULL THEN (SELECT code FROM ci_daily_tasks WHERE id = $8::bigint) END)
        RETURNING id`,
       [B.id, B.code, B.location_id, B.location_code, B.container_code, userId, kind, taskId]
@@ -3533,6 +3598,7 @@ function registerFabricWarehouse(app, deps) {
     const id = auditId(req);
     const A = await auditRow(client, id);
     if (!A) return fail(res, 404, "Auditoría no encontrada.");
+    if (notMine(req, A)) return fail(res, 403, "Esta auditoría es de otra persona.");
     if (A.status !== "open") return fail(res, 409, "Esta auditoría ya está cerrada.");
     const late = await ciTimeOver(client, A);
     if (late) return fail(res, 409, late, { code: "time_over" });
@@ -3584,9 +3650,29 @@ function registerFabricWarehouse(app, deps) {
     const id = auditId(req);
     const A = await auditRow(client, id);
     if (!A) return fail(res, 404, "Auditoría no encontrada.");
+    if (notMine(req, A)) return fail(res, 403, "Esta auditoría es de otra persona.");
     if (A.status !== "open") return fail(res, 409, "Esta auditoría ya está cerrada.");
     const late = await ciTimeOver(client, A);
     if (late) return fail(res, 409, late, { code: "time_over" });
+    // Single-color container counted by color: CI_SPOT_CHECK rolls must be pulled and scanned
+    // (or all of them, when the container has fewer rolls).
+    const counted = (Array.isArray(A.color_counts) ? A.color_counts : []).reduce((n, c) => n + (c.qty || 0), 0);
+    if (counted > 0) {
+      const info = (await client.query(
+        `SELECT (SELECT end_labeled_at FROM fabric_boxes WHERE id = $2) AS labeled,
+                (SELECT COUNT(DISTINCT COALESCE(NULLIF(UPPER(TRIM(r.color)), ''), 'SIN COLOR'))::int
+                   FROM fabric_inventory_audit_items i LEFT JOIN fabric_rolls r ON r.id = i.roll_id
+                  WHERE i.audit_id = $1 AND i.expected) AS colors,
+                (SELECT COUNT(*)::int FROM fabric_inventory_audit_items WHERE audit_id = $1 AND scanned_at IS NOT NULL) AS scanned,
+                (SELECT COUNT(*)::int FROM fabric_inventory_audit_items WHERE audit_id = $1 AND expected) AS expected`,
+        [id, A.box_id])).rows[0];
+      const need = Math.min(CI_SPOT_CHECK, info.expected, info.scanned + counted);
+      if (!info.labeled && info.colors === 1 && info.scanned < need) {
+        return fail(res, 409, `Contenedor de un solo color: saque al azar y escanee ${need} rollo(s) antes de terminar (lleva ${info.scanned}).`, { code: "spot_check", need, scanned: info.scanned });
+      }
+    }
+    await client.query("BEGIN");
+    await applyColorCounts(client, A, req.user?.id || null);   // rolls counted by color
     const c = await auditCounts(client, id);
     const total = c.found + c.pending + c.extra + c.unknown;
     const accuracy = total ? Math.round((c.found / total) * 10000) / 100 : 100;
@@ -3598,11 +3684,17 @@ function registerFabricWarehouse(app, deps) {
         WHERE id = $1`,
       [id, c.found, c.pending, c.extra, c.unknown, accuracy, str(req.body?.note), req.user?.id || null]
     );
+    // A relabeling audit (every sticker scanned) is what marks the container as labeled.
+    if (A.kind === "reetiquetado") {
+      await client.query(`UPDATE fabric_boxes SET end_labeled_at = now(), end_labeled_by = $2 WHERE id = $1`, [A.box_id, req.user?.id || null]);
+    }
+    await client.query("COMMIT");
     res.json({ success: true, audit: await auditRow(client, id), items: await auditItems(client, id, false) });
   }));
 
   app.post(`${BASE}/audits/:id/cancel`, authenticateToken, withClient(async (req, res, client) => {
     const id = auditId(req);
+    if (notMine(req, await auditRow(client, id))) return fail(res, 403, "Esta auditoría es de otra persona.");
     const u = await client.query(`UPDATE fabric_inventory_audits SET status = 'cancelled', finished_at = now(), finished_by = $2 WHERE id = $1 AND status = 'open' RETURNING id`, [id, req.user?.id || null]);
     if (!u.rows.length) return fail(res, 409, "La auditoría no está abierta.");
     res.json({ success: true });
@@ -3666,7 +3758,12 @@ function registerFabricWarehouse(app, deps) {
       success: true, days,
       totals: { ...tot, accuracy: denom ? Math.round((tot.found / denom) * 1000) / 10 : null },
       coverage: { audited, boxes: boxes.length },
-      boxes, weeks,
+      boxes: isCI(req) ? await (async () => {
+        // Blind count: no roll counts of containers control interno has not just audited.
+        const mine = await myRecentAudited(client, req.user.id);
+        return boxes.map((b) => (mine.has(String(b.id)) ? b : { ...b, stored: null }));
+      })() : boxes,
+      weeks,
     });
   }));
 
@@ -3678,9 +3775,10 @@ function registerFabricWarehouse(app, deps) {
     const st = ["open", "closed", "cancelled"].includes(req.query.status) ? req.query.status : null;
     if (st) { params.push(st); where.push(`a.status = $${params.length}`); }
     else where.push(`a.status <> 'cancelled'`);
-    // kind=almacen|recurrente|espontanea ; mine=1 → only the audits this user started
-    if (["almacen", "recurrente", "espontanea"].includes(req.query.kind)) { params.push(req.query.kind); where.push(`a.kind = $${params.length}`); }
-    if (req.query.mine === "1" && req.user?.id) { params.push(req.user.id); where.push(`a.started_by = $${params.length}`); }
+    // kind=almacen|recurrente|espontanea|reetiquetado ; mine=1 → only the audits this user started
+    if (["almacen", "recurrente", "espontanea", "reetiquetado"].includes(req.query.kind)) { params.push(req.query.kind); where.push(`a.kind = $${params.length}`); }
+    // Control interno sees only its own audits.
+    if ((req.query.mine === "1" || isCI(req)) && req.user?.id) { params.push(req.user.id); where.push(`a.started_by = $${params.length}`); }
     const { rows } = await client.query(
       `SELECT a.*, us.full_name AS started_by_name, uf.full_name AS finished_by_name,
               (SELECT COUNT(*)::int FROM fabric_inventory_audit_items i WHERE i.audit_id = a.id AND i.result = 'found') AS found_now,
@@ -3698,9 +3796,199 @@ function registerFabricWarehouse(app, deps) {
     const id = auditId(req);
     const A = await auditRow(client, id);
     if (!A) return fail(res, 404, "Auditoría no encontrada.");
+    if (notMine(req, A)) return fail(res, 403, "Solo puede ver sus propias auditorías.");
     // While open the expected list is not returned (blind count): only what was scanned.
     const items = await auditItems(client, id, A.status === "open");
     res.json({ success: true, audit: A, counts: await auditCounts(client, id), items });
+  }));
+
+  // ----------------------------------------------------------------------
+  //  COUNT BY COLOR — audit rolls whose label cannot be seen
+  // ----------------------------------------------------------------------
+  // The auditor scans the rolls that show a label, then types how many of the other
+  // rolls he sees of each color. At «Terminar», per color, the unscanned expected rolls
+  // count as found up to that number (marked «por conteo»); the rest stay missing, and
+  // any extra counted roll is a «sobrante contado» (unknown, no roll number).
+  //   GET  /audits/:id/colors   colors of the container (names only, no quantities)
+  //   POST /audits/:id/count    { counts: [{ color, qty }] }  saved until «Terminar»
+  const colorKey = (c) => String(c || "").trim().toUpperCase() || "SIN COLOR";
+
+  // Rolls moved into the container since its last audit: a «scan these» list, shown
+  // only once the audit has started (control interno: its own audits).
+  app.get(`${BASE}/audits/:id/moved`, authenticateToken, withClient(async (req, res, client) => {
+    const id = auditId(req);
+    const A = await auditRow(client, id);
+    if (!A) return fail(res, 404, "Auditoría no encontrada.");
+    if (notMine(req, A)) return fail(res, 403, "Esta auditoría es de otra persona.");
+    if (A.kind === "reetiquetado") return res.json({ success: true, rolls: [] });
+    res.json({ success: true, rolls: await movedRolls(client, A) });
+  }));
+
+  app.get(`${BASE}/audits/:id/colors`, authenticateToken, withClient(async (req, res, client) => {
+    const id = auditId(req);
+    const A = await auditRow(client, id);
+    if (!A) return fail(res, 404, "Auditoría no encontrada.");
+    if (notMine(req, A)) return fail(res, 403, "Esta auditoría es de otra persona.");
+    const colors = (await client.query(
+      `SELECT DISTINCT COALESCE(NULLIF(UPPER(TRIM(r.color)), ''), 'SIN COLOR') AS color
+         FROM fabric_inventory_audit_items i LEFT JOIN fabric_rolls r ON r.id = i.roll_id
+        WHERE i.audit_id = $1 AND i.expected
+        ORDER BY 1`, [id])).rows.map((r) => r.color);
+    const box = (await client.query(`SELECT end_labeled_at FROM fabric_boxes WHERE id = $1`, [A.box_id])).rows[0];
+    const moved = (await movedRolls(client, A)).length;
+    // Single-color container without end labels: counting cannot tell rolls apart, so
+    // «Terminar» asks for CI_SPOT_CHECK rolls pulled out and scanned.
+    const spotCheck = !box?.end_labeled_at && colors.length === 1 ? CI_SPOT_CHECK : 0;
+    res.json({ success: true, colors, counts: A.color_counts || [], end_labeled: !!box?.end_labeled_at,
+      moved, spot_check: spotCheck, scanned: (await auditCounts(client, id)).scanned });
+  }));
+
+  app.post(`${BASE}/audits/:id/count`, authenticateToken, withClient(async (req, res, client) => {
+    const id = auditId(req);
+    const A = await auditRow(client, id);
+    if (!A) return fail(res, 404, "Auditoría no encontrada.");
+    if (notMine(req, A)) return fail(res, 403, "Esta auditoría es de otra persona.");
+    if (A.status !== "open") return fail(res, 409, "Esta auditoría ya está cerrada.");
+    const late = await ciTimeOver(client, A);
+    if (late) return fail(res, 409, late, { code: "time_over" });
+    const merged = new Map();
+    for (const c of Array.isArray(req.body?.counts) ? req.body.counts : []) {
+      const qty = Math.max(0, Math.min(999, parseInt(c?.qty, 10) || 0));
+      const k = colorKey(c?.color).slice(0, 80);
+      if (qty) merged.set(k, (merged.get(k) || 0) + qty);
+    }
+    const counts = [...merged].map(([color, qty]) => ({ color, qty }));
+    await client.query(`UPDATE fabric_inventory_audits SET color_counts = $2 WHERE id = $1`,
+      [id, counts.length ? JSON.stringify(counts) : null]);
+    res.json({ success: true, counts, total: counts.reduce((s, c) => s + c.qty, 0) });
+  }));
+
+  // Apply the saved color counts to an audit (called by «Terminar», inside its transaction).
+  async function applyColorCounts(client, A, userId) {
+    const counts = Array.isArray(A.color_counts) ? A.color_counts : [];
+    if (!counts.length) return;
+    // Recently moved rolls must be scanned: a count never marks them as found.
+    const moved = new Set((await movedRolls(client, A)).map((m) => String(m.roll_id)));
+    const left = (await client.query(
+      `SELECT i.id, i.roll_id, COALESCE(NULLIF(UPPER(TRIM(r.color)), ''), 'SIN COLOR') AS color
+         FROM fabric_inventory_audit_items i LEFT JOIN fabric_rolls r ON r.id = i.roll_id
+        WHERE i.audit_id = $1 AND i.expected AND i.scanned_at IS NULL AND i.result = 'missing'
+        ORDER BY i.roll_no`, [A.id])).rows.filter((x) => !moved.has(String(x.roll_id)));
+    for (const { color, qty } of counts) {
+      const mine = left.filter((x) => x.color === color).slice(0, qty);
+      if (mine.length) {
+        await client.query(
+          `UPDATE fabric_inventory_audit_items SET result = 'found', counted = TRUE, scanned_at = now(), scanned_by = $2
+            WHERE id = ANY($1::bigint[])`, [mine.map((x) => x.id), userId]);
+      }
+      for (let k = mine.length + 1; k <= qty; k++) {
+        await client.query(
+          `INSERT INTO fabric_inventory_audit_items(audit_id, roll_no, expected, result, counted, count_color, scanned_at, scanned_by)
+           VALUES ($1, $2, FALSE, 'unknown', TRUE, $3, now(), $4) ON CONFLICT (audit_id, roll_no) DO NOTHING`,
+          [A.id, `CONTEO-${color}-${k}`.slice(0, 80), color, userId]);
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------------
+  //  ROLL END LABELS — one-time relabeling of rolls already in the warehouse
+  // ----------------------------------------------------------------------
+  // Many rolls (Skytex) have their ticket on the side, so an auditor has to pull every
+  // roll out to scan it. The warehouse team prints, per container, one sticker per
+  // roll (barcode = roll number, the same value the scanner already reads) and sticks
+  // it on the roll end. When a container is done, it is marked as labeled.
+  //   GET  /roll-labels/boxes            placed containers, rolls, labeled or not
+  //   GET  /roll-labels/box/:id          in-stock rolls of one container (to print)
+  //   POST /roll-labels/box/:id/done     { done: true | false }   (warehouse, CEO, admin)
+  //   POST /roll-labels/box/:id/verify   start / resume the relabeling audit (RE-00001):
+  //                                      scan every sticker once it is on the roll; when
+  //                                      it is finished the container is marked labeled
+  // Control interno relabels too, but only containers it finished auditing in the last
+  // CI_RELABEL_DAYS days: the sheets list what is inside, so they never come before the
+  // count (the audit stays blind). It cannot just mark a container: it has to finish the
+  // relabeling audit, which compares the real rolls with its earlier count.
+  // Relabeling is outside the daily task's clock.
+  const LABEL_ROLES = ["fabric_warehouse", "master", "admin", "control_internal"];
+  const labelsOnly = (req, res) => {
+    if (LABEL_ROLES.includes(req.user?.role)) return true;
+    fail(res, 403, "Sin acceso a las etiquetas de los rollos.");
+    return false;
+  };
+  // Control interno: did this user finish a count of this container in the last few days?
+  const auditedByMe = async (client, boxId, userId) => (await myRecentAudited(client, userId)).has(String(boxId));
+
+  app.get(`${BASE}/roll-labels/boxes`, authenticateToken, withClient(async (req, res, client) => {
+    if (!labelsOnly(req, res)) return;
+    const ci = isCI(req);
+    const all = (await client.query(
+      `SELECT b.id, b.code, l.code AS location_code, c.code AS container_code,
+              b.end_labeled_at, u.full_name AS end_labeled_by_name,
+              (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS stored,
+              (SELECT a.finished_at FROM fabric_inventory_audits a
+                WHERE a.box_id = b.id AND a.status = 'closed' AND COALESCE(a.finished_by, a.started_by) = $1
+                ORDER BY a.finished_at DESC LIMIT 1) AS my_audit_at
+         FROM fabric_boxes b
+         JOIN fabric_locations l ON l.id = b.location_id
+         LEFT JOIN fabric_containers c ON c.id = l.container_id
+         LEFT JOIN users u ON u.id = b.end_labeled_by
+        WHERE b.is_active
+        ORDER BY c.code, l.sort_order, l.code`, [req.user?.id || 0])).rows;
+    const withRolls = all.filter((b) => b.stored > 0);
+    const totals = {
+      boxes: withRolls.length, labeled: withRolls.filter((b) => b.end_labeled_at).length,
+      rolls: withRolls.reduce((s, b) => s + b.stored, 0),
+      rolls_labeled: withRolls.filter((b) => b.end_labeled_at).reduce((s, b) => s + b.stored, 0),
+    };
+    // Control interno sees only the containers it audited in the last CI_RELABEL_DAYS days.
+    const mine = ci ? await myRecentAudited(client, req.user.id) : null;
+    const boxes = ci ? all.filter((b) => mine.has(String(b.id))) : all;
+    // Its own open relabeling audit per container (to continue scanning stickers).
+    const open = (await client.query(
+      `SELECT box_id, id FROM fabric_inventory_audits WHERE kind = 'reetiquetado' AND status = 'open' AND started_by = $1`,
+      [req.user?.id || 0])).rows;
+    boxes.forEach((b) => { b.relabel_audit_id = open.find((o) => String(o.box_id) === String(b.id))?.id || null; });
+    res.json({ success: true, boxes, totals, audited_only: ci, relabel_days: CI_RELABEL_DAYS });
+  }));
+
+  app.get(`${BASE}/roll-labels/box/:id`, authenticateToken, withClient(async (req, res, client) => {
+    if (!labelsOnly(req, res)) return;
+    const id = parseInt(req.params.id, 10) || 0;
+    const B = await boxInfo(client, id);
+    if (!B) return fail(res, 404, "Contenedor no encontrado.");
+    if (isCI(req) && !(await auditedByMe(client, id, req.user.id))) {
+      return fail(res, 403, `Primero audite ${B.code}. Las etiquetas se imprimen después del conteo (hasta ${CI_RELABEL_DAYS} días después).`);
+    }
+    const rolls = (await client.query(
+      `SELECT r.id, r.roll_no, r.color, r.fabric_name, r.yards, r.lot, r.po_number, r.supplier
+         FROM fabric_rolls r WHERE r.box_id = $1 AND r.status = 'in_stock'
+        ORDER BY r.color NULLS LAST, r.roll_no`, [id])).rows;
+    res.json({ success: true, box: B, rolls });
+  }));
+
+  app.post(`${BASE}/roll-labels/box/:id/done`, authenticateToken, withClient(async (req, res, client) => {
+    if (!labelsOnly(req, res)) return;
+    const id = parseInt(req.params.id, 10) || 0;
+    if (isCI(req)) return fail(res, 403, "Escanee cada etiqueta en «Verificar etiquetas»: al terminar, el contenedor queda marcado.");
+    const done = req.body?.done !== false;
+    const r = await client.query(
+      `UPDATE fabric_boxes SET end_labeled_at = ${done ? "now()" : "NULL"}, end_labeled_by = ${done ? "$2" : "NULL"}
+        WHERE id = $1 RETURNING id, code, end_labeled_at`, done ? [id, req.user?.id || null] : [id]);
+    if (!r.rows[0]) return fail(res, 404, "Contenedor no encontrado.");
+    res.json({ success: true, box: r.rows[0] });
+  }));
+
+  // Relabeling audit: once the stickers are on, scan each one. Finishing it marks the
+  // container as labeled; its result stays in the audit log next to the earlier count.
+  app.post(`${BASE}/roll-labels/box/:id/verify`, authenticateToken, withClient(async (req, res, client) => {
+    if (!labelsOnly(req, res)) return;
+    const id = parseInt(req.params.id, 10) || parseInt(req.body?.boxId, 10) || 0;
+    const B = await boxInfo(client, id);
+    if (!B) return fail(res, 404, "Contenedor no encontrado.");
+    if (isCI(req) && !(await auditedByMe(client, id, req.user.id))) {
+      return fail(res, 403, `Primero audite ${B.code}.`);
+    }
+    const r = await startAudit(client, B, { userId: req.user?.id || null, kind: "reetiquetado" });
+    res.json({ success: true, relabel: true, ...r });
   }));
 
   // ======================================================================
@@ -3726,21 +4014,27 @@ function registerFabricWarehouse(app, deps) {
   const ciToday = async (client) =>
     (await client.query(`SELECT to_char((now() AT TIME ZONE $1)::date, 'YYYY-MM-DD') AS d`, [CI_TZ])).rows[0].d;
 
-  // Random containers for a new task: placed and active, with rolls first,
-  // spread over the divisions (one per division before a second one anywhere).
+  // Random containers for a new task: placed and active, with rolls first, spread over the
+  // divisions (one per division before a second one anywhere). While the warehouse is
+  // being relabeled, containers WITHOUT end labels come first — single-color ones first,
+  // where counting is weakest — so each day's audit is also the next relabeling. Once
+  // every container is labeled, the pick is simply random.
   async function ciPickBoxes(client, n) {
     return (await client.query(
       `SELECT x.id, x.code, x.location_code, x.container_code
          FROM (
            SELECT b.id, b.code, l.code AS location_code, c.code AS container_code,
                   EXISTS (SELECT 1 FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS has_rolls,
-                  row_number() OVER (PARTITION BY l.container_id ORDER BY random()) AS rn
+                  (b.end_labeled_at IS NOT NULL) AS labeled,
+                  ((SELECT COUNT(DISTINCT COALESCE(NULLIF(UPPER(TRIM(r.color)), ''), '-')) FROM fabric_rolls r
+                     WHERE r.box_id = b.id AND r.status = 'in_stock') = 1) AS single_color,
+                  row_number() OVER (PARTITION BY l.container_id, (b.end_labeled_at IS NOT NULL) ORDER BY random()) AS rn
              FROM fabric_boxes b
              JOIN fabric_locations l ON l.id = b.location_id
              LEFT JOIN fabric_containers c ON c.id = l.container_id
             WHERE b.is_active
          ) x
-        ORDER BY x.has_rolls DESC, x.rn, random()
+        ORDER BY x.has_rolls DESC, x.labeled ASC, x.single_color DESC, x.rn, random()
         LIMIT $1`, [n])).rows;
   }
 
@@ -3973,7 +4267,7 @@ function registerFabricWarehouse(app, deps) {
     const rows = (await client.query(
       `SELECT l.id AS location_id, l.code AS location_code, l.rack_level, l.rack_slot,
               c.id AS division_id, c.code AS division_code, c.name AS division_name,
-              b.id AS box_id, b.code AS box_code,
+              b.id AS box_id, b.code AS box_code, b.end_labeled_at,
               (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS stored,
               (SELECT COALESCE(SUM(r.yards), 0) FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS yards,
               la.id AS audit_id, la.audit_code, la.kind AS audit_kind, la.accuracy, la.finished_at,
@@ -3981,7 +4275,7 @@ function registerFabricWarehouse(app, deps) {
               ci.id AS ci_audit_id, ci.audit_code AS ci_audit_code, ci.kind AS ci_kind,
               ci.accuracy AS ci_accuracy, ci.finished_at AS ci_finished_at,
               (SELECT COUNT(*)::int FROM fabric_inventory_audits x
-                WHERE x.box_id = b.id AND x.status = 'closed' AND x.kind IN ('recurrente', 'espontanea')
+                WHERE x.box_id = b.id AND x.status = 'closed' AND x.kind IN ('recurrente', 'espontanea', 'reetiquetado')
                   AND x.finished_at >= now() - interval '90 days') AS ci_audits_90
          FROM fabric_locations l
          JOIN fabric_containers c ON c.id = l.container_id
@@ -3990,7 +4284,7 @@ function registerFabricWarehouse(app, deps) {
          LEFT JOIN LATERAL (SELECT * FROM fabric_inventory_audits a WHERE a.box_id = b.id AND a.status = 'closed'
                              ORDER BY a.finished_at DESC LIMIT 1) la ON TRUE
          LEFT JOIN LATERAL (SELECT * FROM fabric_inventory_audits a WHERE a.box_id = b.id AND a.status = 'closed'
-                               AND a.kind IN ('recurrente', 'espontanea')
+                               AND a.kind IN ('recurrente', 'espontanea', 'reetiquetado')
                              ORDER BY a.finished_at DESC LIMIT 1) ci ON TRUE
         WHERE c.is_active
         ORDER BY c.code, l.sort_order, l.code`)).rows;
@@ -4013,6 +4307,13 @@ function registerFabricWarehouse(app, deps) {
       }
       d.levels = Math.max(CI_RACK_LEVELS, ...d.cells.map((c) => c.level));
       d.slots = Math.max(1, ...d.cells.map((c) => c.slot));
+    }
+    // Blind count: control interno sees roll counts only of containers it just audited.
+    if (isCI(req)) {
+      const mine = await myRecentAudited(client, req.user.id);
+      divisions.forEach((d) => d.cells.forEach((c) => {
+        if (c.box_id && !mine.has(String(c.box_id))) { c.stored = null; c.yards = null; }
+      }));
     }
     res.json({ success: true, levels: CI_RACK_LEVELS, divisions });
   }));
