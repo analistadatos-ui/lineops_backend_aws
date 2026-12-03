@@ -3441,6 +3441,20 @@ function registerFabricWarehouse(app, deps) {
       ORDER BY i.scanned_at DESC NULLS LAST, i.roll_no`, [id])).rows
     .map((i) => ({ ...i, system_status_text: i.system_status ? AUDIT_STATUS_TEXT[i.system_status] || i.system_status : null }));
 
+  // Rolls in the audited container RIGHT NOW (in_stock), for the result panel. It can
+  // differ from the audit's «expected» (the snapshot taken when the audit started).
+  // Not sent to control interno when CI_BLIND_COUNT is on (see below).
+  const boxNow = async (client, A) => {
+    if (!A?.box_id) return null;
+    const r = (await client.query(
+      `SELECT b.code, l.code AS location_code,
+              (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS stored,
+              (SELECT COALESCE(SUM(r.yards), 0) FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS yards
+         FROM fabric_boxes b LEFT JOIN fabric_locations l ON l.id = b.location_id
+        WHERE b.id = $1`, [A.box_id])).rows[0];
+    return r ? { ...r, yards: Number(r.yards), at: new Date().toISOString() } : null;
+  };
+
   // Roles that run control interno audits (espontánea) and see its reports.
   const CI_ROLES = ["control_internal", "master", "admin"];
   const isCI = (req) => req.user?.role === "control_internal";
@@ -3694,7 +3708,9 @@ function registerFabricWarehouse(app, deps) {
       await client.query(`UPDATE fabric_boxes SET end_labeled_at = now(), end_labeled_by = $2 WHERE id = $1`, [A.box_id, req.user?.id || null]);
     }
     await client.query("COMMIT");
-    res.json({ success: true, audit: await auditRow(client, id), items: await auditItems(client, id, false) });
+    const done = await auditRow(client, id);
+    res.json({ success: true, audit: done, items: await auditItems(client, id, false),
+      box_now: CI_BLIND_COUNT && isCI(req) ? null : await boxNow(client, done) });
   }));
 
   app.post(`${BASE}/audits/:id/cancel`, authenticateToken, withClient(async (req, res, client) => {
@@ -3804,7 +3820,8 @@ function registerFabricWarehouse(app, deps) {
     if (notMine(req, A)) return fail(res, 403, "Solo puede ver sus propias auditorías.");
     // While open the expected list is not returned (blind count): only what was scanned.
     const items = await auditItems(client, id, A.status === "open");
-    res.json({ success: true, audit: A, counts: await auditCounts(client, id), items });
+    const now = CI_BLIND_COUNT && isCI(req) ? null : await boxNow(client, A);
+    res.json({ success: true, audit: A, counts: await auditCounts(client, id), items, box_now: now });
   }));
 
   // ----------------------------------------------------------------------
