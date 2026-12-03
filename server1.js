@@ -66,6 +66,42 @@ app.use("/api/", (req, res, next) => {
 app.use(compression());
 app.use(express.json({ limit: "12mb", verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
+// ----------------------------------------------------------------------
+// 🍪 LOGIN TOKEN IN AN httpOnly COOKIE
+// The token is no longer given to the browser's JavaScript (localStorage),
+// so an XSS bug can't steal it. The browser sends the cookie by itself on
+// every /api request. SameSite=Strict stops other sites from using it (CSRF).
+// ----------------------------------------------------------------------
+const cookieParser = require("cookie-parser");
+app.use(cookieParser());
+
+const AUTH_COOKIE = "token";
+const parseDurationMs = (v) => {
+  const m = /^(\d+)\s*([smhd])?$/.exec(String(v).trim());
+  if (!m) return 24 * 60 * 60 * 1000;
+  return Number(m[1]) * { s: 1e3, m: 6e4, h: 3.6e6, d: 8.64e7 }[m[2] || "s"];
+};
+const setAuthCookie = (res, token, expiresIn) => {
+  res.cookie(AUTH_COOKIE, token, {
+    httpOnly: true,      // JavaScript can't read it
+    secure: true,        // HTTPS only (browsers also allow it on http://localhost)
+    sameSite: "strict",  // never sent on requests started by another site
+    path: "/api",        // only sent to the API, not to static files
+    maxAge: parseDurationMs(expiresIn),
+  });
+};
+const clearAuthCookie = (res) =>
+  res.clearCookie(AUTH_COOKIE, { httpOnly: true, secure: true, sameSite: "strict", path: "/api" });
+
+// Every existing check (authenticateToken, the activity log, the modules) reads
+// the Authorization header. Fill it from the cookie so none of them has to change.
+// The cookie wins over any header the frontend still sends (e.g. "Bearer null").
+app.use("/api/", (req, _res, next) => {
+  const fromCookie = req.cookies?.[AUTH_COOKIE];
+  if (fromCookie) req.headers.authorization = `Bearer ${fromCookie}`;
+  next();
+});
+
 const allowedOrigins = process.env.CORS_ORIGINS
   ? process.env.CORS_ORIGINS.split(",")
   : ["http://localhost:3000"];
@@ -1120,11 +1156,11 @@ app.post(
         securityLog("login_outside_office", req, { username: user.username, role: user.role });
       }
 
+      setAuthCookie(res, token, JWT_EXPIRES_IN);
       res.json({
         success: true,
         message: "Login successful",
-        user,
-        token,
+        user, // the token goes only in the httpOnly cookie, never in the body
       });
     } catch (err) {
       next(err);
@@ -1139,13 +1175,14 @@ app.get("/api/me", authenticateToken, (req, res) => {
 });
 
 // TV screens call this every hour to stay logged in 24/7
-app.post("/api/refresh-token", authenticateToken, (req, res) => {
+app.post("/api/refresh-token", authenticateToken, allowRoles("soporte_it"), (req, res) => {
   const token = jwt.sign(
     { id: req.user.id, username: req.user.username, role: req.user.actual_role },
     JWT_SECRET,
     { expiresIn: "72h" } // safety margin for reboots or network outages
   );
-  res.json({ success: true, token });
+  setAuthCookie(res, token, "72h");
+  res.json({ success: true });
 });
 
 
@@ -1415,6 +1452,7 @@ itControlPanel(app, {
 
 
 app.post("/api/logout", (req, res) => {
+  clearAuthCookie(res); // the browser deletes the token cookie
   res.json({ success: true, message: "Logged out successfully" });
 });
 
