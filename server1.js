@@ -3148,7 +3148,7 @@ async function mergeOrInsertAssignment(client, a) {
 //   strictStart = true → if assignedDate itself can't take a single piece, the
 //   move is rejected (409 DROP_DAY_UNUSABLE) and the order stays where it was.
 // ---------------------------------------------------------------------------
-app.patch("/api/line-assignments/:id/move", authenticateToken, async (req, res) => {
+app.patch("/api/line-assignments/:id/move", authenticateToken, allowRoles("planner"), async (req, res) => {
   const client = await pool.connect();
   // Add whole days to a YYYY-MM-DD string without any timezone drift.
   const addDaysStr = (ymdStr, n) => {
@@ -3375,7 +3375,7 @@ app.patch("/api/line-assignments/:id/move", authenticateToken, async (req, res) 
 //    left untouched.
 //  - Weekends are skipped (a Friday block lands on the following Monday).
 // ---------------------------------------------------------------------------
-app.patch("/api/line-assignments/:id/insert-shift", authenticateToken, async (req, res) => {
+app.patch("/api/line-assignments/:id/insert-shift", authenticateToken, allowRoles("planner"), async (req, res) => {
   const client = await pool.connect();
   const addDaysStr = (ymdStr, k) => {
     const [y, m, d] = ymdStr.split("-").map(Number);
@@ -3518,7 +3518,7 @@ app.patch("/api/line-assignments/:id/insert-shift", authenticateToken, async (re
 // following days. All-or-nothing: if the whole selection can't fit within the
 // horizon, roll back and leave every block exactly where it was.
 // ---------------------------------------------------------------------------
-app.post("/api/line-assignments/move-batch", authenticateToken, async (req, res) => {
+app.post("/api/line-assignments/move-batch", authenticateToken, allowRoles("planner"), async (req, res) => {
   const client = await pool.connect();
   const addDaysStr = (ymdStr, n) => {
     const [y, m, d] = ymdStr.split("-").map(Number);
@@ -3701,7 +3701,7 @@ app.post("/api/line-assignments/move-batch", authenticateToken, async (req, res)
 //
 // Body: { workOrderId, lineNo, date }   (date = día que cerró corto)
 // ---------------------------------------------------------------------------
-app.post("/api/line-assignments/carry-balance", authenticateToken, async (req, res) => {
+app.post("/api/line-assignments/carry-balance", authenticateToken, allowRoles("planner"), async (req, res) => {
   const client = await pool.connect();
   const addDaysStr = (ymdStr, k) => {
     const [y, m, d] = ymdStr.split("-").map(Number);
@@ -4013,7 +4013,7 @@ app.post("/api/line-assignments/carry-balance", authenticateToken, async (req, r
 //  - Only status='planned' rows shift; released/completed/cancelled history is
 //    left untouched. Weekends AND registered holidays are skipped.
 // ---------------------------------------------------------------------------
-app.post("/api/line-assignments/insert-shift-batch", authenticateToken, async (req, res) => {
+app.post("/api/line-assignments/insert-shift-batch", authenticateToken, allowRoles("planner"), async (req, res) => {
   const client = await pool.connect();
   const addDaysStr = (ymdStr, k) => {
     const [y, m, d] = ymdStr.split("-").map(Number);
@@ -4276,7 +4276,7 @@ app.post("/api/line-assignments/insert-shift-batch", authenticateToken, async (r
 //
 // Body: { undo: <token from insert-shift-batch> }
 // ---------------------------------------------------------------------------
-app.post("/api/line-assignments/insert-shift-undo", authenticateToken, async (req, res) => {
+app.post("/api/line-assignments/insert-shift-undo", authenticateToken, allowRoles("planner"), async (req, res) => {
   const client = await pool.connect();
   const reinsert = async (r) => {
     // line_run_id: keep only if the run still exists (matches ON DELETE SET NULL).
@@ -4360,7 +4360,7 @@ app.post("/api/line-assignments/insert-shift-undo", authenticateToken, async (re
   }
 });
 
-app.get("/api/lineleader/latest-run", authenticateToken, allowRoles("line_leader", "engineer", "supervisor"), async (req, res, next) => {
+app.get("/api/lineleader/latest-run", authenticateToken, allowRoles("line_leader", "engineer"), async (req, res, next) => {
   const client = await pool.connect();
   try {
     await setSchema(client);
@@ -4689,7 +4689,7 @@ app.get("/api/multi-style/latest-group", authenticateToken, async (req, res) => 
 });
 
 // Compatibility routes (server.js style)
-app.get("/api/run/:runId", async (req, res) => {
+app.get("/api/run/:runId", authenticateToken, async (req, res) => {
   const client = await pool.connect();
   try {
     await setSchema(client);
@@ -7698,7 +7698,7 @@ async function getLineCapacityForDate(client, date) {
 // GET /api/planning/lines — planner-defined lines (engineering hasn't
 // configured them yet). The board shows these as empty lines so orders can be
 // dropped before any run exists.
-app.get("/api/planning/lines", authenticateToken, async (req, res) => {
+app.get("/api/planning/lines", authenticateToken, allowRoles("planner"), async (req, res) => {
   const client = await pool.connect();
   try {
     await setSchema(client);
@@ -7772,7 +7772,7 @@ app.post(
 // still has assignments).
 app.delete(
   "/api/planning/lines/:lineNo",
-  authenticateToken,
+  authenticateToken, allowRoles("planner"),
   async (req, res) => {
     const client = await pool.connect();
     try {
@@ -8380,7 +8380,7 @@ async function cleanupOrphanDraftRuns(client, lineNo, runDate) {
 // Body: { ids: number[] }   (assignment ids)
 // Returns: { success, created, alreadyPresent, cells, message }
 // ---------------------------------------------------------------------------
-app.post("/api/line-assignments/confirm", authenticateToken, async (req, res) => {
+app.post("/api/line-assignments/confirm", authenticateToken, allowRoles("planner"), async (req, res) => {
   const client = await pool.connect();
   console.log("🔵 CONFIRM hit:", JSON.stringify(req.body), "user:", req.user?.id ?? req.user?.username);
   try {
@@ -8472,7 +8472,7 @@ app.post("/api/line-assignments/confirm", authenticateToken, async (req, res) =>
 });
 
 
-app.post("/api/line-assignments", authenticateToken, async (req, res) => {
+app.post("/api/line-assignments", authenticateToken, allowRoles("planner"), async (req, res) => {
   const client = await pool.connect();
   try {
     await setSchema(client);
@@ -8599,7 +8599,7 @@ app.post("/api/line-assignments", authenticateToken, async (req, res) => {
 });
 
 
-app.delete("/api/line-assignments/:id", authenticateToken, async (req, res) => {
+app.delete("/api/line-assignments/:id", authenticateToken, allowRoles("planner"), async (req, res) => {
   const client = await pool.connect();
   try {
     await setSchema(client);
@@ -12053,7 +12053,7 @@ app.delete("/api/users/:id", authenticateToken, allowRoles("engineer", "supervis
  * GET /api/customers
  * POST /api/customers
  */
-app.get("/api/customers", authenticateToken, async (req, res) => {
+app.get("/api/customers", authenticateToken,async (req, res) => {
   const client = await pool.connect();
   try {
     await setSchema(client);
