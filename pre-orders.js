@@ -570,45 +570,109 @@ function registerPreOrders(app, deps) {
     }
   });
 
-  // ---- PUT: editar (solo mientras siga pendiente) ------------------------
-  app.put("/api/pre-orders/:id", authenticateToken, async (req, res) => {
-    const { errors, data } = parseBody(req.body || {});
-    if (errors.length) {
-      return res.status(400).json({ success: false, error: `Faltan datos: ${errors.join(", ")}` });
-    }
-    const id = parseInt(req.params.id, 10);
-    const client = await pool.connect();
-    try {
-      await setSchema(client);
-      const cur = await client.query("SELECT status FROM pre_orders WHERE id = $1", [id]);
-      if (cur.rows.length === 0) return res.status(404).json({ success: false, error: "Pre-orden no encontrada" });
-      if (cur.rows[0].status === "converted") {
-        return res.status(400).json({ success: false, error: "La pre-orden ya se convirtió en PO; edita la orden de producción" });
-      }
-      const cust = await client.query("SELECT name FROM customers WHERE id = $1", [data.customerId]);
-      if (cust.rows.length === 0) return res.status(400).json({ success: false, error: "Cliente no encontrado" });
+  // ---------------------------------------------------------------------------
+//  PUT /api/pre-orders/:id  — editar una pre-orden PENDIENTE.
+//
+//  Pegar dentro de la función que exporta pre-orders.js, junto a las demás
+//  rutas (usa los mismos authenticateToken, pool y setSchema que recibe
+//  registerPreOrders). Recibe el mismo cuerpo que el POST /api/pre-orders.
+//
+//  Solo se editan pre-órdenes 'pending': una parcial o convertida ya tiene
+//  POs reales con ese estilo/cliente, y una cancelada ya no cuenta.
+// ---------------------------------------------------------------------------
+app.put("/api/pre-orders/:id", authenticateToken, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await setSchema(client);
 
-      const { rows } = await client.query(
-        `UPDATE pre_orders SET
-            tipo = $2, modelo = $3, correlativo = $4, style_code = $5, estilo = $6,
-            style_description = $7, customer_id = $8, customer_name = $9,
-            cliente_code = $10, customer_po = $11, pieces = $12, sam_minutes = $13,
-            target_date = $14, notes = $15, updated_by = $16, updated_at = NOW()
-          WHERE id = $1
-          RETURNING ${SELECT_COLS}`,
-        [id, data.tipo, data.modelo, data.correlativo, data.styleCode, data.estilo,
-         data.styleDescription, data.customerId, cust.rows[0].name, data.clienteCode,
-         data.customerPo, data.pieces, data.samMinutes, data.targetDate, data.notes,
-         req.user?.id ?? null]
-      );
-      res.json({ success: true, preOrder: rows[0] });
-    } catch (err) {
-      console.error("\u274c PUT /api/pre-orders/:id:", err.message);
-      res.status(500).json({ success: false, error: err.message });
-    } finally {
-      client.release();
+    const id = parseInt(req.params.id, 10);
+    if (!id) return res.status(400).json({ success: false, error: "id inválido" });
+
+    const {
+      tipo, modelo, correlativo, estilo, styleDescription,
+      customerId, clienteCode, customerPo,
+      pieces, samMinutes, targetDate, notes,
+    } = req.body || {};
+
+    // Mismas reglas que el wizard.
+    const piecesNum = parseInt(pieces, 10) || 0;
+    const samNum = parseFloat(samMinutes) || 0;
+    if (!tipo || !modelo || !/^[0-9]{2}$/.test(String(correlativo || ""))) {
+      return res.status(400).json({ success: false, error: "Tipo, modelo y correlativo de 2 dígitos son requeridos" });
     }
-  });
+    if (!customerId || !/^[A-Z0-9]{3}$/.test(String(clienteCode || "").toUpperCase())) {
+      return res.status(400).json({ success: false, error: "Cliente y código de cliente de 3 letras son requeridos" });
+    }
+    if (piecesNum <= 0) {
+      return res.status(400).json({ success: false, error: "Piezas debe ser mayor a 0" });
+    }
+
+    await client.query("BEGIN");
+
+    const cur = await client.query(
+      `SELECT id, status, pre_order_no FROM pre_orders WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (cur.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ success: false, error: "Pre-orden no encontrada" });
+    }
+    if (cur.rows[0].status !== "pending") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        success: false,
+        error: `${cur.rows[0].pre_order_no} ya no está pendiente y no se puede editar`,
+      });
+    }
+
+    // style_code solo se actualiza si es una columna real (en algunas
+    // instalaciones se arma en el SELECT).
+    const hasStyleCode = await client.query(
+      `SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'pre_orders' AND column_name = 'style_code'`
+    );
+
+    const params = [
+      tipo, modelo, correlativo,
+      (estilo || "").trim() || null,
+      (styleDescription || "").trim() || null,
+      Number(customerId),
+      String(clienteCode).toUpperCase(),
+      (customerPo || "").trim() || null,
+      piecesNum,
+      samNum,
+      targetDate || null,
+      (notes || "").trim() || null,
+      id,
+    ];
+    let setStyleCode = "";
+    if (hasStyleCode.rows.length) {
+      params.push(`${tipo}${modelo}${correlativo}`);
+      setStyleCode = `, style_code = $${params.length}`;
+    }
+
+    const upd = await client.query(
+      `UPDATE pre_orders
+          SET tipo = $1, modelo = $2, correlativo = $3,
+              estilo = $4, style_description = $5,
+              customer_id = $6, cliente_code = $7, customer_po = $8,
+              pieces = $9, sam_minutes = $10, target_date = $11, notes = $12
+              ${setStyleCode}
+        WHERE id = $13
+        RETURNING *`,
+      params
+    );
+
+    await client.query("COMMIT");
+    res.json({ success: true, preOrder: upd.rows[0] });
+  } catch (err) {
+    try { await client.query("ROLLBACK"); } catch { /* sin transacción abierta */ }
+    console.error("❌ PUT /api/pre-orders/:id", err);
+    res.status(500).json({ success: false, error: err.message || "No se pudo actualizar la pre-orden" });
+  } finally {
+    client.release();
+  }
+});
 
   // ---- POST /:id/convert: marcar como convertida (total o parcial) -------
   // La llama NuevaOrdenWizard DESPUÉS de que POST /api/production-orders
