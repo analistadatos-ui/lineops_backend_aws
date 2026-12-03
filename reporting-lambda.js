@@ -223,7 +223,7 @@ const ROUTES = {
     params: {},
   },
   "/reports/line-efficiency": {
-    desc: "Eficiencia por línea y día: producido (empaque), meta, minutos SAM, minutos disponibles. Misma fórmula que la TV de línea.",
+    desc: "Eficiencia por línea y día: producido (empaque), meta, minutos SAM, minutos disponibles. Misma fórmula que el tablero Skyrina (DIARIO): una cuadrilla por línea+estilo+día.",
     params: { ...RANGE, lineNo: P.text(20, "Línea (ej. L8)") },
     required: ["startDate", "endDate"],
     maxDays: 92,
@@ -446,45 +446,81 @@ app.get("/reports/catalog", (req, res) => {
 });
 
 // GET /reports/line-efficiency?startDate&endDate[&lineNo]
-// Same formula as /api/line-tv/week-efficiency (server1.js):
-//   efficiency = Σ(packed × SAM) / Σ(operators × hours × 60)
+// Same rules as the Skyrina dashboard (server1.js /api/supervisor/summary =
+// DIARIO tile, /api/skyrina/period-summary, /daily-production,
+// /line-performance-detail):
+//   efficiency = Σ(packed × SAM) / Σ(crew available minutes)
+//   • available minutes = line_runs.operators_count × working_hours × 60
+//     (the planned crew, NOT a count of run_operators rows)
+//   • ONE CREW per (day, line, style): a colour split / two POs of the same
+//     style share the operators, so Meta and minutes count ONCE (MAX across
+//     the runs), never once per run. Different styles on a line are separate
+//     crews and are added.
+//   • packed = sewed qty of operations named like '%pack%' / '%emp%', reached
+//     through run_operators -> operator_operations, summed over every run.
+//   • every run of the day counts (the dashboard does not drop drafts).
 app.get("/reports/line-efficiency", withClient(async (req, res, client) => {
   const { startDate, endDate } = req.query;
   const lineNo = req.query.lineNo || null;
   const { rows } = await client.query(
-    `WITH run_totals AS (
-       SELECT lr.line_no,
+    `WITH runs AS (
+       SELECT lr.id                                  AS run_id,
+              lr.line_no,
               lr.run_date,
+              lr.style,
               COALESCE(lr.sam_minutes, 0)::numeric   AS sam,
-              COALESCE(lr.working_hours, 0)::numeric AS wh,
               COALESCE(lr.target_pcs, 0)::numeric    AS target,
-              COALESCE(NULLIF((SELECT COUNT(*) FROM run_operators ro WHERE ro.run_id = lr.id), 0),
-                       lr.operators_count, 0)::numeric AS ops,
-              COALESCE((
-                SELECT SUM(se.sewed_qty)
-                  FROM operator_operations oo
-                  JOIN operation_sewed_entries se ON se.operation_id = oo.id
-                 WHERE oo.run_id = lr.id
-                   AND (   oo.operation_name ILIKE '%pack%'
-                        OR oo.operation_name ILIKE '%emp%'
-                        OR oo.operation_name ILIKE '%finished%'
-                        OR oo.operation_name ILIKE '%terminado%')
-              ), 0)::numeric AS packed
+              (COALESCE(lr.working_hours, 0) * COALESCE(lr.operators_count, 0) * 60)::numeric
+                                                     AS available_minutes
          FROM line_runs lr
         WHERE lr.run_date BETWEEN $1::date AND $2::date
           AND ($3::text IS NULL OR lr.line_no = $3)
-          AND COALESCE(lr.is_draft, false) = false
+     ),
+     crews AS (
+       SELECT run_date, line_no, style,
+              MAX(target)            AS crew_target,
+              MAX(available_minutes) AS crew_minutes,
+              COUNT(*)               AS runs
+         FROM runs
+        GROUP BY run_date, line_no, style
+     ),
+     crew_day AS (
+       SELECT run_date, line_no,
+              SUM(crew_target)  AS target,
+              SUM(crew_minutes) AS available_minutes,
+              SUM(runs)         AS runs,
+              COUNT(*)          AS crews
+         FROM crews
+        GROUP BY run_date, line_no
+     ),
+     run_packing AS (
+       SELECT r.run_id, r.run_date, r.line_no, r.sam,
+              COALESCE(SUM(se.sewed_qty), 0)::numeric AS packed
+         FROM runs r
+         JOIN run_operators ro          ON ro.run_id = r.run_id
+         JOIN operator_operations oo    ON oo.run_operator_id = ro.id
+         LEFT JOIN operation_sewed_entries se ON se.operation_id = oo.id
+        WHERE (oo.operation_name ILIKE '%pack%' OR oo.operation_name ILIKE '%emp%')
+        GROUP BY r.run_id, r.run_date, r.line_no, r.sam
+     ),
+     prod_day AS (
+       SELECT run_date, line_no,
+              SUM(packed)       AS produced,
+              SUM(packed * sam) AS sam_output
+         FROM run_packing
+        GROUP BY run_date, line_no
      )
-     SELECT line_no,
-            to_char(run_date, 'YYYY-MM-DD') AS date,
-            SUM(packed)        AS produced,
-            SUM(target)        AS target,
-            SUM(packed * sam)  AS sam_output,
-            SUM(ops * wh * 60) AS available_minutes,
-            COUNT(*)           AS runs
-       FROM run_totals
-      GROUP BY line_no, run_date
-      ORDER BY run_date, line_no`,
+     SELECT cd.line_no,
+            to_char(cd.run_date, 'YYYY-MM-DD') AS date,
+            COALESCE(p.produced, 0)            AS produced,
+            cd.target                          AS target,
+            COALESCE(p.sam_output, 0)          AS sam_output,
+            cd.available_minutes               AS available_minutes,
+            cd.runs                            AS runs,
+            cd.crews                           AS crews
+       FROM crew_day cd
+       LEFT JOIN prod_day p ON p.run_date = cd.run_date AND p.line_no = cd.line_no
+      ORDER BY cd.run_date, cd.line_no`,
     [startDate, endDate, lineNo]
   );
 
@@ -496,6 +532,7 @@ app.get("/reports/line-efficiency", withClient(async (req, res, client) => {
     samOutput: num(r.sam_output),
     availableMinutes: num(r.available_minutes),
     runs: num(r.runs),
+    crews: num(r.crews),
     efficiencyPct: pct(num(r.sam_output), num(r.available_minutes)),
     attainmentPct: pct(num(r.produced), num(r.target)),
   }));
