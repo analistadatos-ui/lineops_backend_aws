@@ -28,7 +28,7 @@
 //   orig_meters and every return is logged in fabric_inspection_returns.
 //
 // Inventory audit (Inventario › Auditoría, PDA): scan a container, then every
-// roll physically in it (blind count: the expected list is not shown). On
+// roll physically in it (the list of expected rolls is not shown, only how many). On
 // «Terminar» the scan is compared with the system: found / missing (expected,
 // not scanned) / extra (scanned, system has it elsewhere) / unknown label.
 // Accuracy = found ÷ (found + missing + extra + unknown).
@@ -3445,10 +3445,15 @@ function registerFabricWarehouse(app, deps) {
   const CI_ROLES = ["control_internal", "master", "admin"];
   const isCI = (req) => req.user?.role === "control_internal";
 
-  // ---- Blind count for control interno -----------------------------------------
-  // While an audit is open, control interno never learns how many or which rolls the
-  // container should have: every answer to its requests drops the expected totals.
-  // (A relabeling audit keeps them: the auditor already has the sticker sheet.)
+  // ---- Expected totals for control interno ------------------------------------
+  // Control interno sees HOW MANY rolls a container should have (expected total, roll
+  // counts per container), so while scanning it knows how many are still to find.
+  // It never sees WHICH rolls: the expected list of an open audit is not sent
+  // (GET /audits/:id returns only the scanned rolls until «Terminar»).
+  // .env CI_BLIND_COUNT=true brings back the full blind count: while an audit is open
+  // no expected totals at all, and no roll counts of containers it has not just audited.
+  // (A relabeling audit always keeps them: the auditor already has the sticker sheet.)
+  const CI_BLIND_COUNT = String(process.env.CI_BLIND_COUNT || "").trim().toLowerCase() === "true";
   const CI_RELABEL_DAYS = 3;      // after auditing a container, days to relabel it
   const CI_MOVED_DAYS = 7;        // «recently moved» window when the container has no earlier audit
   const CI_SPOT_CHECK = 3;        // single-color containers: rolls to pull and scan
@@ -3466,7 +3471,7 @@ function registerFabricWarehouse(app, deps) {
   };
   app.use([`${BASE}/audits`, `${BASE}/control-internal`, `${BASE}/roll-labels`], (req, res, next) => {
     const json = res.json.bind(res);
-    res.json = (body) => json(isCI(req) ? hideExpected(body) : body);
+    res.json = (body) => json(CI_BLIND_COUNT && isCI(req) ? hideExpected(body) : body);
     next();
   });
   // Containers this user finished auditing in the last CI_RELABEL_DAYS days: the only
@@ -3758,7 +3763,7 @@ function registerFabricWarehouse(app, deps) {
       success: true, days,
       totals: { ...tot, accuracy: denom ? Math.round((tot.found / denom) * 1000) / 10 : null },
       coverage: { audited, boxes: boxes.length },
-      boxes: isCI(req) ? await (async () => {
+      boxes: CI_BLIND_COUNT && isCI(req) ? await (async () => {
         // Blind count: no roll counts of containers control interno has not just audited.
         const mine = await myRecentAudited(client, req.user.id);
         return boxes.map((b) => (mine.has(String(b.id)) ? b : { ...b, stored: null }));
@@ -4308,8 +4313,8 @@ function registerFabricWarehouse(app, deps) {
       d.levels = Math.max(CI_RACK_LEVELS, ...d.cells.map((c) => c.level));
       d.slots = Math.max(1, ...d.cells.map((c) => c.slot));
     }
-    // Blind count: control interno sees roll counts only of containers it just audited.
-    if (isCI(req)) {
+    // Blind count (CI_BLIND_COUNT): control interno sees roll counts only of containers it just audited.
+    if (CI_BLIND_COUNT && isCI(req)) {
       const mine = await myRecentAudited(client, req.user.id);
       divisions.forEach((d) => d.cells.forEach((c) => {
         if (c.box_id && !mine.has(String(c.box_id))) { c.stored = null; c.yards = null; }
