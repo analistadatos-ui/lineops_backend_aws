@@ -27,6 +27,9 @@
 //     destino (de mañana en adelante, aunque esten en semanas bloqueadas): se
 //     quita de esas casillas SOLO lo que falta para el cambio; si una queda en
 //     0 se borra. Las casillas futuras quedan en la bitacora (pulled_future).
+//     En cambio de COLOR solo se adelantan piezas de ESE color (de la misma
+//     orden o de otro PO del mismo estilo/cliente), y lo que falta se mide
+//     contra lo libre del color, no solo contra lo libre de la orden.
 //   • MOTIVO obligatorio. Todo queda en plan_urgent_changes (quien, cuando,
 //     de que a que y por que), y el tablero marca la casilla con ⚡.
 //   • El candado de TODO el tablero (plan_board_lock) SI se respeta: la ruta
@@ -223,7 +226,9 @@ async function settlePastCell(client, { workOrderId, lineNo, date, produced }) {
 // Adelanta piezas de UNA casilla FUTURA (orden + linea + dia > hoy): le quita
 // hasta `need` piezas, primero de las filas del color destino y luego de las
 // demas (la mas grande primero). Filas en 0 se borran. Devuelve lo tomado.
-async function pullFutureCell(client, { workOrderId, lineNo, date, need, preferColor }) {
+// Con `onlyColor` (cambio de COLOR) solo se toca ese color: adelantar piezas
+// de otro color cambiaria la mezcla de colores de la orden.
+async function pullFutureCell(client, { workOrderId, lineNo, date, need, preferColor, onlyColor }) {
   const cell = await client.query(
     `SELECT id, color, assigned_quantity
        FROM line_assignments
@@ -234,7 +239,10 @@ async function pullFutureCell(client, { workOrderId, lineNo, date, need, preferC
       FOR UPDATE`,
     [workOrderId, String(lineNo), date]
   );
-  const parts = cell.rows.map((r) => ({ id: r.id, color: r.color, qty: Number(r.assigned_quantity) || 0 }));
+  const all = cell.rows.map((r) => ({ id: r.id, color: r.color, qty: Number(r.assigned_quantity) || 0 }));
+  const cellTotal = all.reduce((t, r) => t + r.qty, 0);
+  const oc = normColor(onlyColor);
+  const parts = oc ? all.filter((r) => normColor(r.color) === oc) : all;
   const assigned = parts.reduce((t, r) => t + r.qty, 0);
   if (!parts.length || assigned <= 0) return { assigned: 0, taken: 0, emptied: false, colors: [] };
   const pc = normColor(preferColor);
@@ -257,7 +265,7 @@ async function pullFutureCell(client, { workOrderId, lineNo, date, need, preferC
     left -= take;
     if (r.color) colors.push(normColor(r.color));
   }
-  return { assigned, taken: n2(taken), emptied: n2(assigned - taken) <= 0, colors };
+  return { assigned, taken: n2(taken), emptied: n2(cellTotal - taken) <= 0, colors };
 }
 
 /**
@@ -507,7 +515,8 @@ function registerPlanUrgentChanges(app, deps) {
                 SUM(la.assigned_quantity)::numeric AS assigned,
                 ARRAY_AGG(la.id ORDER BY la.id) AS assignment_ids,
                 COALESCE(ARRAY_AGG(DISTINCT UPPER(TRIM(la.color))) FILTER (WHERE la.color IS NOT NULL AND TRIM(la.color) <> ''), ARRAY[]::text[]) AS colors,
-                BOOL_OR(la.status = 'released' OR la.line_run_id IS NOT NULL) AS sent
+                BOOL_OR(la.status = 'released' OR la.line_run_id IS NOT NULL) AS sent,
+                JSON_AGG(json_build_object('c', UPPER(TRIM(COALESCE(la.color, ''))), 'q', la.assigned_quantity)) AS parts
            FROM line_assignments la
            JOIN work_orders w ON w.id = la.work_order_id
           WHERE la.assigned_date > CURRENT_DATE
@@ -529,6 +538,11 @@ function registerPlanUrgentChanges(app, deps) {
           assigned: Number(r.assigned) || 0,
           assignment_ids: r.assignment_ids || [],
           colors: r.colors || [],
+          // Piezas por color de la casilla (el cambio de color solo adelanta su color).
+          by_color: (r.parts || []).reduce((m, p) => {
+            if (p.c) m[p.c] = n2((m[p.c] || 0) + (Number(p.q) || 0));
+            return m;
+          }, {}),
           sent: !!r.sent,
         })),
       });
@@ -691,13 +705,26 @@ function registerPlanUrgentChanges(app, deps) {
         return n2(target - (sameOrder ? assignedAll - qty : assignedAll));
       };
 
+      // Lo pedido del color destino que aun no esta asignado (null = sin desglose).
+      const colorTarget = newColor ? tgtColors[newColor] : null;
+      const colorFreeNow = async () =>
+        colorTarget == null ? null : n2(colorTarget - (await assignedActive(client, targetWoId, newColor)));
+
       // ---- adelantar piezas de casillas FUTURAS de la orden destino ----------
       // Solo lo que falte despues de la bolsa y los saldos: el resto del plan
-      // futuro se queda como esta.
+      // futuro se queda como esta. En cambio de COLOR lo que falta se mide
+      // tambien contra el color (la orden puede tener piezas libres de otro
+      // color) y solo se adelantan casillas de ESE color.
       const pulled = [];
       const wantedFut = Array.isArray(body.futureCells) ? body.futureCells.slice(0, 60) : [];
-      if (wantedFut.length && target > 0) {
-        let need = Math.ceil(qty - (await freeNow()));
+      const colorPull = mode === "color" && !!newColor;
+      if (wantedFut.length && (target > 0 || (colorPull && colorTarget != null))) {
+        let need = target > 0 ? qty - (await freeNow()) : 0;
+        if (colorPull) {
+          const cf = await colorFreeNow();
+          if (cf != null) need = Math.max(need, qty - cf);
+        }
+        need = Math.ceil(need);
         const seenF = new Set();
         for (const c of wantedFut) {
           if (need <= 0) break;
@@ -707,9 +734,12 @@ function registerPlanUrgentChanges(app, deps) {
           if (seenF.has(k)) continue;
           seenF.add(k);
           if (lineNo === String(src.line_no) && date === src.day) continue; // la casilla urgente no
-          const r = await pullFutureCell(client, { workOrderId: targetWoId, lineNo, date, need, preferColor: newColor });
+          const r = await pullFutureCell(client, {
+            workOrderId: targetWoId, lineNo, date, need, preferColor: newColor,
+            onlyColor: colorPull ? newColor : null,
+          });
           if (r.assigned === 0) {
-            throw new HttpError(409, `La casilla Línea ${lineNo} ${date} de ${tgt.work_order_no} ya no tiene piezas (o ya no es futura). Recargue el tablero.`);
+            throw new HttpError(409, `La casilla Línea ${lineNo} ${date} de ${tgt.work_order_no} ya no tiene piezas${colorPull ? ` del color ${newColor}` : ""} (o ya no es futura). Recargue el tablero.`);
           }
           if (r.taken <= 0) continue;
           need -= r.taken;
@@ -728,9 +758,8 @@ function registerPlanUrgentChanges(app, deps) {
           { maxQuantity: Math.max(Math.floor(orderFree), 0) });
       }
       const warnings = [];
-      const colorTarget = newColor ? tgtColors[newColor] : null;
       if (colorTarget != null) {
-        const colorFree = n2(colorTarget - (await assignedActive(client, targetWoId, newColor)));
+        const colorFree = await colorFreeNow();
         if (qty > colorFree) {
           warnings.push(`El color ${newColor} queda ${Math.ceil(qty - Math.max(colorFree, 0))} pzas por encima de lo pedido en la orden.`);
         }
