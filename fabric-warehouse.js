@@ -3498,6 +3498,16 @@ function registerFabricWarehouse(app, deps) {
   // Control interno opens only its own audits.
   const notMine = (req, A) => isCI(req) && !!A && String(A.started_by) !== String(req.user.id)
     && String(A.finished_by || "") !== String(req.user.id);
+  // Same rule as notMine, for lists that only carry the audit id and who did it:
+  // true when this user may open GET /audits/:id for that audit.
+  // Reading: only control interno audits exist, so control interno may OPEN any
+  // finished (closed) audit of the team. An audit still in progress stays private to
+  // whoever is counting it (blind count). Changing an audit (scan, finish, fix…) still
+  // uses notMine: only its own.
+  const cannotView = (req, A) => !!A && A.status !== "closed" && notMine(req, A);
+  // For lists that only carry the id of a CLOSED audit (rack, summary): can this user open it?
+  const canOpenAudit = (req, auditId, startedBy, finishedBy) => !!auditId
+    && !cannotView(req, { status: "closed", started_by: startedBy, finished_by: finishedBy });
 
   // Rolls moved INTO the audited container (one by one, not with the whole container)
   // after its last closed audit — or in the last CI_MOVED_DAYS days if it was never
@@ -3760,6 +3770,7 @@ function registerFabricWarehouse(app, deps) {
       `SELECT b.id, b.code, l.code AS location_code, c.code AS container_code,
               (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS stored,
               la.id AS audit_id, la.accuracy, la.finished_at, la.missing, la.extra, la.unknown,
+              la.started_by AS la_started_by, la.finished_by AS la_finished_by,
               (SELECT id FROM fabric_inventory_audits o WHERE o.box_id = b.id AND o.status = 'open' ORDER BY id DESC LIMIT 1) AS open_audit_id
          FROM fabric_boxes b
          JOIN fabric_locations l ON l.id = b.location_id
@@ -3767,6 +3778,12 @@ function registerFabricWarehouse(app, deps) {
          LEFT JOIN LATERAL (SELECT * FROM fabric_inventory_audits a WHERE a.box_id = b.id AND a.status = 'closed'
                              ORDER BY a.finished_at DESC LIMIT 1) la ON TRUE
         ORDER BY c.code, l.sort_order, l.code`)).rows;
+    // Control interno opens only audits it started or finished (see notMine): flag the
+    // ones it can open so the screen does not link to an audit that answers 403.
+    boxes.forEach((b) => {
+      b.audit_viewable = canOpenAudit(req, b.audit_id, b.la_started_by, b.la_finished_by);
+      delete b.la_started_by; delete b.la_finished_by;
+    });
     const cutoff = Date.now() - days * 86400000;
     const audited = boxes.filter((b) => b.finished_at && new Date(b.finished_at).getTime() >= cutoff).length;
     // Accuracy per week (last 12 weeks), for a small trend.
@@ -3817,7 +3834,7 @@ function registerFabricWarehouse(app, deps) {
     const id = auditId(req);
     const A = await auditRow(client, id);
     if (!A) return fail(res, 404, "Auditoría no encontrada.");
-    if (notMine(req, A)) return fail(res, 403, "Solo puede ver sus propias auditorías.");
+    if (cannotView(req, A)) return fail(res, 403, "Esta auditoría está en curso por otra persona.");
     // While open the expected list is not returned (blind count): only what was scanned.
     const items = await auditItems(client, id, A.status === "open");
     const now = CI_BLIND_COUNT && isCI(req) ? null : await boxNow(client, A);
@@ -4294,6 +4311,8 @@ function registerFabricWarehouse(app, deps) {
               (SELECT COALESCE(SUM(r.yards), 0) FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS yards,
               la.id AS audit_id, la.audit_code, la.kind AS audit_kind, la.accuracy, la.finished_at,
               la.missing, la.extra, la.unknown,
+              la.started_by AS la_started_by, la.finished_by AS la_finished_by,
+              ci.started_by AS ci_started_by, ci.finished_by AS ci_finished_by,
               ci.id AS ci_audit_id, ci.audit_code AS ci_audit_code, ci.kind AS ci_kind,
               ci.accuracy AS ci_accuracy, ci.finished_at AS ci_finished_at,
               (SELECT COUNT(*)::int FROM fabric_inventory_audits x
@@ -4337,6 +4356,13 @@ function registerFabricWarehouse(app, deps) {
         if (c.box_id && !mine.has(String(c.box_id))) { c.stored = null; c.yards = null; }
       }));
     }
+    // Control interno opens only audits it started or finished (see notMine): keep the
+    // last audits on screen, but flag which ones this user can open.
+    divisions.forEach((d) => d.cells.forEach((c) => {
+      c.audit_viewable = canOpenAudit(req, c.audit_id, c.la_started_by, c.la_finished_by);
+      c.ci_audit_viewable = canOpenAudit(req, c.ci_audit_id, c.ci_started_by, c.ci_finished_by);
+      delete c.la_started_by; delete c.la_finished_by; delete c.ci_started_by; delete c.ci_finished_by;
+    }));
     res.json({ success: true, levels: CI_RACK_LEVELS, divisions });
   }));
 
