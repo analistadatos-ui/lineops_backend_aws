@@ -189,21 +189,483 @@ function localDay(ts) {
   return isNaN(d.getTime()) ? null : plantDay.format(d); // "YYYY-MM-DD"
 }
 
-// Does cut_orders actually have the verification columns yet? Cached per process
-// so we ask the catalog once, not on every request.
-let VERIFY_COLS = null;
-async function hasVerifyCols(client) {
-  if (VERIFY_COLS !== null) return VERIFY_COLS;
+// Does cut_orders actually have a given column yet? Cached per process so we
+// ask the catalog once per column, not on every request.
+const COL_CACHE = new Map();
+async function hasColumn(client, column) {
+  if (COL_CACHE.has(column)) return COL_CACHE.get(column);
   const { rows } = await client.query(`
     SELECT 1
       FROM information_schema.columns
      WHERE table_name = 'cut_orders'
-       AND column_name = 'verified_at'
+       AND column_name = $1
        AND table_schema = ANY (current_schemas(false))
      LIMIT 1
-  `);
-  VERIFY_COLS = rows.length > 0;
-  return VERIFY_COLS;
+  `, [column]);
+  COL_CACHE.set(column, rows.length > 0);
+  return rows.length > 0;
+}
+const hasVerifyCols = (client) => hasColumn(client, 'verified_at');
+// cut_group_id llega junto con la tabla cut_groups (cut-orders.js → initSchema).
+const hasGroupCols = (client) => hasColumn(client, 'cut_group_id');
+
+// ---- Agrupación de cortes ---------------------------------------------------
+const groupNo = (id) => (id == null ? null : `GRUPO-${String(id).padStart(4, '0')}`);
+const cutNo = (id) => `CORTE-${String(id).padStart(4, '0')}`;
+const GROUP_BY_LABEL = { style_fabric: 'Estilo + tela', item_code: 'Item code' };
+const PRIORITY_RANK = { urgent: 0, intermediate: 1, normal: 2 };
+const uniqJoin = (list) => [...new Set(list.filter((v) => v != null && String(v).trim() !== '').map((v) => String(v).trim()))].join(', ');
+
+// Etapa de un grupo: la del miembro activo MENOS avanzado. Un grupo no está
+// terminado mientras una sola de sus órdenes siga en corte o sin verificar.
+function groupStageOf(stages) {
+  const active = stages.filter((s) => s !== 'cancelled');
+  if (!active.length) return stages.length ? 'cancelled' : 'planning';
+  return active.reduce((min, s) => (STAGES.indexOf(s) < STAGES.indexOf(min) ? s : min));
+}
+
+// Filtro de agrupación: all | grouped (sólo órdenes en grupo) | single (sin grupo).
+const GROUPINGS = ['all', 'grouped', 'single'];
+function groupingCond(grouping, enabled) {
+  if (grouping === 'grouped') return enabled ? 'co.cut_group_id IS NOT NULL' : 'FALSE';
+  if (grouping === 'single') return enabled ? 'co.cut_group_id IS NULL' : null;
+  return null;
+}
+
+// Condición de búsqueda: work order, pedido, id del corte, CORTE-0012 o GRUPO-0003.
+function searchCond(p, groupsEnabled) {
+  const parts = [
+    `wo.work_order_no::text ILIKE ${p}`,
+    `wo.customer_po::text ILIKE ${p}`,
+    `co.id::text ILIKE ${p}`,
+    `('CORTE-' || lpad(co.id::text, 4, '0')) ILIKE ${p}`,
+  ];
+  if (groupsEnabled) parts.push(`('GRUPO-' || lpad(co.cut_group_id::text, 4, '0')) ILIKE ${p}`);
+  return `(${parts.join(' OR ')})`;
+}
+const likeParam = (search) => `%${search.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+
+// ---------------------------------------------------------------------------
+// Desglose de un corte (y de un GRUPO de cortes) para el panel lateral.
+// ---------------------------------------------------------------------------
+// `to_jsonb(co)` evita tronar si alguna columna opcional (fabrics, priority,
+// verified_at, cut_group_id…) todavía no existe en esta base.
+const BREAKDOWN_SELECT = `
+        SELECT to_jsonb(co) AS co,
+               to_char(co.cut_date, 'YYYY-MM-DD') AS cut_day,
+               wo.work_order_no,
+               wo.customer_name,
+               wo.customer_po,
+               wo.style_description,
+               wo.style_code,
+               wo.color AS wo_color
+          FROM cut_orders co
+          JOIN work_orders wo ON wo.id = co.work_order_id
+`;
+
+// Desglose de UNA orden: por talla (planeado, piezas en marcadas, paneles,
+// cortado, restante) y por marcada (paneles, piezas, tallas, si está cerrada).
+function buildBreakdown(r) {
+  const co = r.co || {};
+  const row = co; // same field names as the list query (amount_cut, remaining_to_cut, verified_at…)
+  const sp = asArray(co.size_progress);
+  const markers = asArray(co.markers);
+  const planned = num(co.quantity);
+  const cut = cutOf(row, sp);
+  const remaining = remainingOf(row, sp, cut, planned);
+  const status = co.status || 'pending';
+  const stage = stageOf({ row, markers, planned, cut, remaining, status });
+
+  const spByTalla = {};
+  for (const s of sp) {
+    const t = String(s.talla || '').trim().toUpperCase();
+    if (t) spByTalla[t] = s;
+  }
+
+  // ---- Por talla -------------------------------------------------------
+  const sizes = new Map();
+  const sizeOf = (t) => {
+    if (!sizes.has(t)) {
+      sizes.set(t, {
+        talla: t,
+        planned: 0,          // pedido de la talla
+        marker_pieces: 0,    // piezas que traen las marcadas
+        panels: 0,           // paneles de las marcadas que tocan la talla
+        panels_done: 0,      // …de esas, las marcadas cerradas
+        cut: 0,              // piezas cortadas
+        remaining: 0,
+        over: 0,
+        markers: 0,          // en cuántas marcadas aparece
+        sp_panels: null,     // paneles que capturó el cortador (si los hay)
+      });
+    }
+    return sizes.get(t);
+  };
+
+  // Pedido por talla: size_progress manda; si no, la lista `sizes` del corte.
+  for (const s of sp) {
+    const t = String(s.talla || '').trim().toUpperCase();
+    if (!t) continue;
+    const cur = sizeOf(t);
+    const q = num(s.quantity), c = num(s.amountCut);
+    cur.planned += q;
+    cur.cut += c;
+    cur.remaining += s.remaining != null && s.remaining !== '' ? Math.max(num(s.remaining), 0) : Math.max(q - c, 0);
+    cur.over += Math.max(c - q, 0);
+    if (s.panels != null && s.panels !== '') cur.sp_panels = (cur.sp_panels || 0) + num(s.panels);
+  }
+  if (!sp.length) {
+    for (const s of asArray(co.sizes)) {
+      const t = String((s && (s.talla ?? s.size ?? s.size_code)) || '').trim().toUpperCase();
+      if (!t) continue;
+      sizeOf(t).planned += num(s.quantity ?? s.qty ?? s.pieces);
+    }
+  }
+
+  // Marcadas: paneles y piezas por talla.
+  let panelsTotal = 0, panelsDone = 0, markerPiecesTotal = 0, markersDone = 0;
+  const markerOut = markers.map((m, i) => {
+    const done = markerDone(m || {}, spByTalla, stage);
+    const { out, panels: mPanels, tallaPanels } = markerShape(m);
+    const pieces = markerPieces(m || {});
+
+    panelsTotal += mPanels;
+    markerPiecesTotal += pieces;
+    if (done) { panelsDone += mPanels; markersDone += 1; }
+
+    for (const l of out.lines) sizeOf(l.talla).marker_pieces += l.pieces;
+    for (const [t, p] of tallaPanels) {
+      const cur = sizeOf(t);
+      cur.panels += p;
+      if (done) cur.panels_done += p;
+      cur.markers += 1;
+    }
+
+    return {
+      ...out,
+      index: i + 1,
+      name: (m && m.name) || `Marcada ${i + 1}`,
+      pieces,
+      done,
+      completed_at: (m && m.completedAt) || null,
+      completed_day: m && m.completedAt ? localDay(m.completedAt) : null,
+    };
+  });
+
+  // Sin size_progress: el pedido sale de las marcadas, y lo cortado de las
+  // marcadas cerradas (es lo único que de verdad pasó por la mesa).
+  const cutSource = sp.length ? 'size_progress' : (markers.length ? 'markers' : 'order');
+  for (const s of sizes.values()) {
+    if (!sp.length) {
+      if (!s.planned) s.planned = s.marker_pieces;
+      const doneHere = markerOut
+        .filter((m) => m.done)
+        .reduce((acc, m) => acc + m.lines.filter((l) => l.talla === s.talla).reduce((x, l) => x + l.pieces, 0), 0);
+      s.cut = doneHere;
+      s.remaining = Math.max(s.planned - s.cut, 0);
+      s.over = Math.max(s.cut - s.planned, 0);
+    }
+    // Paneles: las marcadas mandan; si no hay, lo que capturó el cortador.
+    if (!s.panels && s.sp_panels != null) s.panels = s.sp_panels;
+    s.progress = pctOf(s.cut, s.planned);
+    delete s.sp_panels;
+  }
+  const sizeList = [...sizes.values()].sort((a, b) => cmpTalla(a.talla, b.talla));
+
+  if (!panelsTotal && co.panels != null) panelsTotal = num(co.panels);
+  const eff = markerEfficiencyStats(markers);
+  const gid = co.cut_group_id != null ? Number(co.cut_group_id) : null;
+
+  return {
+    order: {
+      id: co.id,
+      cut_no: cutNo(co.id),
+      work_order_no: r.work_order_no,
+      customer_name: r.customer_name,
+      customer_po: r.customer_po,
+      style: co.style_no || r.style_code || r.style_description || null,
+      style_description: r.style_description || null,
+      color: co.color || r.wo_color || null,
+      cut_date: r.cut_day,
+      fabric: co.fabric || null,
+      fabric_code: co.fabric_code || null,
+      total_length: co.total_length != null ? num(co.total_length) : null,
+      status,
+      stage,
+      priority: co.priority || 'normal',
+      cut_group_id: gid,
+      group_no: groupNo(gid),
+      verified_at: co.verified_at || null,
+      verified_by: co.verified_by || null,
+      verification_notes: co.verification_notes || null,
+      notes: co.notes || null,
+    },
+    totals: {
+      planned,
+      cut,
+      remaining,
+      over: Math.max(cut - planned, 0),
+      progress: pctOf(cut, planned),
+      panels: panelsTotal,
+      panels_done: panelsDone,
+      marker_pieces: markerPiecesTotal,
+      marcadas: markers.length,
+      marcadas_done: markersDone,
+      efficiency_avg: eff.avg,
+      sizes: sizeList.length,
+      cut_source: cutSource,
+    },
+    sizes: sizeList,
+    markers: markerOut,
+    fabrics: asArray(co.fabrics).map((f) => ({
+      name: f.name || null,
+      code: f.code || null,
+      yield: f.yield != null && f.yield !== '' ? num(f.yield) : null,
+      total_length: f.totalLength != null && f.totalLength !== '' ? num(f.totalLength) : null,
+    })),
+  };
+}
+
+const pctOf = (cut, planned) => (planned > 0 ? Math.min(Math.round((cut / planned) * 100), 100) : (cut > 0 ? 100 : 0));
+
+// Forma común de una marcada para el desglose. CutPlanning guarda los paneles
+// POR TALLA (line.panels) y marker.panels = su suma; las marcadas viejas sólo
+// traen marker.panels y cada talla usa todos los paneles del trazo.
+function markerShape(m) {
+  const raw = asArray(m && m.lines);
+  const ownPanels = raw.some((l) => l && l.panels != null && l.panels !== '');
+  const mPanelsRaw = m && m.panels != null && m.panels !== '' ? num(m.panels) : null;
+  const lines = raw.map((l) => {
+    const perPanel = num(l.perPanel);
+    const panels = l.panels != null && l.panels !== '' ? num(l.panels) : num(mPanelsRaw);
+    const pieces = l.pieces != null && l.pieces !== '' ? num(l.pieces) : panels * perPanel;
+    return { talla: String(l.talla || '').trim().toUpperCase(), panels, perPanel, pieces };
+  }).filter((l) => l.talla);
+  const panels = mPanelsRaw != null ? mPanelsRaw : lines.reduce((s, l) => s + l.panels, 0);
+  // Paneles por talla dentro de esta marcada (una vez por talla en las viejas).
+  const tallaPanels = new Map();
+  for (const l of lines) {
+    if (ownPanels) tallaPanels.set(l.talla, (tallaPanels.get(l.talla) || 0) + l.panels);
+    else tallaPanels.set(l.talla, panels);
+  }
+  const perPanelSum = m && m.piecesPerPanel != null && m.piecesPerPanel !== ''
+    ? num(m.piecesPerPanel)
+    : lines.reduce((s, l) => s + l.perPanel, 0);
+  return {
+    panels,
+    tallaPanels,
+    out: {
+      panels,
+      pieces_per_panel: perPanelSum,
+      fabric_code: (m && m.fabricCode) || null,
+      efficiency: m && m.efficiency != null && m.efficiency !== '' && num(m.efficiency) > 0 ? num(m.efficiency) : null,
+      length: m && m.longitud != null && m.longitud !== '' && num(m.longitud) > 0
+        ? num(m.longitud)
+        : (m && m.length != null && m.length !== '' ? num(m.length) : null),
+      lines: lines.sort((a, b) => cmpTalla(a.talla, b.talla)),
+    },
+  };
+}
+
+// Desglose de un GRUPO: las tallas y lo cortado suman las órdenes miembro; las
+// marcadas son las del plan del grupo (el trazo completo, con todos sus
+// paneles), y cada una está cerrada cuando todas las órdenes que llevan parte
+// de ella la verificaron.
+function buildGroupBreakdown(group, memberRows) {
+  const members = memberRows.map((r) => buildBreakdown(r));
+  const active = members.filter((bd) => bd.order.status !== 'cancelled');
+  const pool = active.length ? active : members;
+
+  // ---- Por talla: suma de las órdenes ------------------------------------
+  const sizes = new Map();
+  for (const bd of pool) {
+    for (const s of bd.sizes) {
+      const cur = sizes.get(s.talla) || {
+        talla: s.talla, planned: 0, marker_pieces: 0, panels: 0, panels_done: 0,
+        cut: 0, remaining: 0, over: 0, markers: 0,
+      };
+      cur.planned += s.planned;
+      cur.marker_pieces += s.marker_pieces;
+      cur.cut += s.cut;
+      cur.remaining += s.remaining;
+      cur.over += s.over;
+      cur.panels += s.panels;
+      cur.panels_done += s.panels_done;
+      cur.markers = Math.max(cur.markers, s.markers);
+      sizes.set(s.talla, cur);
+    }
+  }
+
+  // ---- Marcadas del grupo ------------------------------------------------
+  const memberMarkers = pool.map((bd, i) => ({ bd, raw: asArray(memberRows[members.indexOf(bd)].co?.markers) }));
+  const groupMarkers = asArray(group.markers);
+  let panelsTotal = 0, panelsDone = 0, markerPiecesTotal = 0, markersDone = 0;
+  const tallaPhysical = new Map(); // talla -> { panels, panels_done, markers }
+  const markerOut = groupMarkers.map((gm, i) => {
+    const { out, panels, tallaPanels } = markerShape(gm);
+    const pieces = markerPieces(gm || {});
+    // Copias de esta marcada en cada orden (mismo id).
+    const copies = [];
+    memberMarkers.forEach(({ bd, raw }) => {
+      const c = raw.find((x) => x && gm && x.id === gm.id);
+      if (c) copies.push({ c, bd });
+    });
+    const doneCopies = copies.filter(({ c, bd }) => markerDone(c, null, bd.order.stage));
+    const done = copies.length > 0 && doneCopies.length === copies.length;
+    const completedAt = doneCopies.reduce((mx, { c }) => (c.completedAt && String(c.completedAt) > mx ? String(c.completedAt) : mx), '') || null;
+
+    panelsTotal += panels;
+    markerPiecesTotal += pieces;
+    if (done) { panelsDone += panels; markersDone += 1; }
+    for (const [t, p] of tallaPanels) {
+      const cur = tallaPhysical.get(t) || { panels: 0, panels_done: 0, markers: 0 };
+      cur.panels += p;
+      if (done) cur.panels_done += p;
+      cur.markers += 1;
+      tallaPhysical.set(t, cur);
+    }
+    return {
+      ...out,
+      index: i + 1,
+      name: (gm && gm.name) || `Marcada ${i + 1}`,
+      pieces,
+      done,
+      orders_with: copies.length,
+      orders_done: doneCopies.length,
+      // Qué orden se lleva cuántas piezas de este trazo.
+      split: copies.map(({ c, bd }) => ({
+        cut_order_id: bd.order.id,
+        cut_no: bd.order.cut_no,
+        work_order_no: bd.order.work_order_no,
+        pieces: markerPieces(c),
+        done: markerDone(c, null, bd.order.stage),
+      })),
+      completed_at: done ? completedAt : null,
+      completed_day: done && completedAt ? localDay(completedAt) : null,
+    };
+  });
+
+  // Paneles por talla: los del trazo físico (sumar los de cada orden contaría
+  // dos veces un panel compartido).
+  if (groupMarkers.length) {
+    for (const s of sizes.values()) {
+      const p = tallaPhysical.get(s.talla);
+      s.panels = p ? p.panels : 0;
+      s.panels_done = p ? p.panels_done : 0;
+      s.markers = p ? p.markers : 0;
+    }
+    for (const [t, p] of tallaPhysical) {
+      if (!sizes.has(t)) {
+        sizes.set(t, { talla: t, planned: 0, marker_pieces: 0, cut: 0, remaining: 0, over: 0, ...p });
+      }
+    }
+  } else {
+    panelsTotal = pool.reduce((s, bd) => s + bd.totals.panels, 0);
+    panelsDone = pool.reduce((s, bd) => s + bd.totals.panels_done, 0);
+    markerPiecesTotal = pool.reduce((s, bd) => s + bd.totals.marker_pieces, 0);
+  }
+  for (const s of sizes.values()) s.progress = pctOf(s.cut, s.planned);
+  const sizeList = [...sizes.values()].sort((a, b) => cmpTalla(a.talla, b.talla));
+
+  const planned = pool.reduce((s, bd) => s + bd.totals.planned, 0);
+  const cut = pool.reduce((s, bd) => s + bd.totals.cut, 0);
+  const remaining = pool.reduce((s, bd) => s + bd.totals.remaining, 0);
+  const over = pool.reduce((s, bd) => s + bd.totals.over, 0);
+  const eff = markerEfficiencyStats(groupMarkers.length ? groupMarkers : pool.flatMap((bd, i) => asArray(memberRows[members.indexOf(bd)].co?.markers)));
+  const sources = new Set(pool.map((bd) => bd.totals.cut_source));
+  const stage = groupStageOf(members.map((bd) => bd.order.stage));
+
+  // Telas: unión de las telas de las órdenes, sumando metros.
+  const fabrics = new Map();
+  for (const bd of pool) {
+    for (const f of bd.fabrics) {
+      const k = `${(f.name || '').toUpperCase()}|${(f.code || '').toUpperCase()}`;
+      const cur = fabrics.get(k) || { name: f.name, code: f.code, yield: f.yield, total_length: null };
+      if (f.total_length != null) cur.total_length = (cur.total_length || 0) + f.total_length;
+      fabrics.set(k, cur);
+    }
+  }
+
+  const allVerified = active.length > 0 && active.every((bd) => bd.order.verified_at);
+  const lastVerified = allVerified
+    ? active.reduce((mx, bd) => (String(bd.order.verified_at) > mx ? String(bd.order.verified_at) : mx), '')
+    : null;
+  const byPriority = [...pool].sort((a, b) => (PRIORITY_RANK[a.order.priority] ?? 2) - (PRIORITY_RANK[b.order.priority] ?? 2));
+  const dates = pool.map((bd) => bd.order.cut_date).filter(Boolean).sort();
+  const gid = Number(group.id);
+
+  return {
+    isGroup: true,
+    group: {
+      id: gid,
+      group_no: groupNo(gid),
+      group_by: group.group_by || null,
+      group_by_label: GROUP_BY_LABEL[group.group_by] || 'Grupo',
+      group_key: group.group_key || null,
+      created_by: group.created_by || null,
+      created_at: group.created_at || null,
+      members_count: members.length,
+    },
+    order: {
+      id: gid,
+      group_no: groupNo(gid),
+      work_order_no: uniqJoin(pool.map((bd) => bd.order.work_order_no)),
+      customer_name: uniqJoin(pool.map((bd) => bd.order.customer_name)),
+      customer_po: uniqJoin(pool.map((bd) => bd.order.customer_po)),
+      style: uniqJoin(pool.map((bd) => bd.order.style)),
+      color: uniqJoin(pool.map((bd) => bd.order.color)),
+      cut_date: dates[0] || null,
+      fabric: pool[0]?.order.fabric || null,
+      fabric_code: pool[0]?.order.fabric_code || null,
+      stage,
+      priority: byPriority[0]?.order.priority || 'normal',
+      verified_at: lastVerified,
+      verified_by: allVerified ? uniqJoin(active.map((bd) => bd.order.verified_by)) || null : null,
+      verification_notes: uniqJoin(pool.map((bd) => bd.order.verification_notes)) || null,
+      notes: null,
+    },
+    totals: {
+      planned,
+      cut,
+      remaining,
+      over,
+      progress: pctOf(cut, planned),
+      panels: panelsTotal,
+      panels_done: panelsDone,
+      marker_pieces: markerPiecesTotal,
+      marcadas: groupMarkers.length || pool.reduce((s, bd) => s + bd.totals.marcadas, 0),
+      marcadas_done: groupMarkers.length ? markersDone : pool.reduce((s, bd) => s + bd.totals.marcadas_done, 0),
+      efficiency_avg: eff.avg,
+      sizes: sizeList.length,
+      cut_source: sources.has('markers') ? 'markers' : sources.has('size_progress') ? 'size_progress' : 'order',
+    },
+    sizes: sizeList,
+    markers: markerOut,
+    fabrics: [...fabrics.values()],
+    members: members
+      .map((bd) => ({
+        id: bd.order.id,
+        cut_no: bd.order.cut_no,
+        work_order_no: bd.order.work_order_no,
+        customer_name: bd.order.customer_name,
+        customer_po: bd.order.customer_po,
+        color: bd.order.color,
+        cut_date: bd.order.cut_date,
+        status: bd.order.status,
+        stage: bd.order.stage,
+        priority: bd.order.priority,
+        planned: bd.totals.planned,
+        cut: bd.totals.cut,
+        remaining: bd.totals.remaining,
+        over: bd.totals.over,
+        progress: bd.totals.progress,
+        marcadas: bd.totals.marcadas,
+        marcadas_done: bd.totals.marcadas_done,
+        verified_at: bd.order.verified_at,
+        verified_by: bd.order.verified_by,
+      }))
+      .sort((a, b) => a.id - b.id),
+  };
 }
 
 function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) {
@@ -237,6 +699,11 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
       const fromDay = allDates ? null : startDate;
       const toDay = allDates ? null : endDate;
       const inRange = (day) => !!day && (!fromDay || day >= fromDay) && (!toDay || day <= toDay);
+      const grouping = GROUPINGS.includes(req.query.grouping) ? req.query.grouping : 'all';
+
+      const verified = await hasVerifyCols(client);
+      const groupsEnabled = await hasGroupCols(client);
+      const gCond = groupingCond(grouping, groupsEnabled);
 
       const params = [];
       const conds = [];
@@ -251,18 +718,19 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
       if (statusFilter) { params.push(statusFilter); conds.push(`co.status = $${params.length}`); }
       if (search) {
         // Escapa los comodines de LIKE para que "%" o "_" se busquen literalmente.
-        params.push(`%${search.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
-        const p = `$${params.length}`;
-        conds.push(`(wo.work_order_no::text ILIKE ${p}
-                  OR wo.customer_po::text ILIKE ${p}
-                  OR co.id::text ILIKE ${p})`);
+        params.push(likeParam(search));
+        conds.push(searchCond(`$${params.length}`, groupsEnabled));
       }
+      if (gCond) conds.push(gCond);
       const where = conds.length ? conds.join(' AND ') : 'TRUE';
 
-      const verified = await hasVerifyCols(client);
       const verifiedSelect = verified
         ? `co.verified_at, co.verified_by,`
         : `NULL::timestamptz AS verified_at, NULL::text AS verified_by,`;
+      const groupSelect = groupsEnabled
+        ? `co.cut_group_id, cg.group_by, cg.group_key,`
+        : `NULL::bigint AS cut_group_id, NULL::text AS group_by, NULL::text AS group_key,`;
+      const groupJoin = groupsEnabled ? `LEFT JOIN cut_groups cg ON cg.id = co.cut_group_id` : '';
 
       const { rows: allRows } = await client.query(`
         SELECT co.id,
@@ -275,6 +743,8 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
                co.total_length,
                co.status,
                ${verifiedSelect}
+               ${groupSelect}
+               (to_jsonb(co)->>'priority') AS priority,
                co.fabric,
                co.fabric_code,
                COALESCE(co.color, wo.color)      AS color,
@@ -288,6 +758,7 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
                wo.style_description
           FROM cut_orders co
           JOIN work_orders wo ON wo.id = co.work_order_id
+          ${groupJoin}
          WHERE ${where}
          ORDER BY co.cut_date DESC, co.created_at DESC
       `, params);
@@ -350,7 +821,13 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
         tallas: 0,
         fabrics_count: 0,
         verification_enabled: verified,
+        // Agrupación: órdenes que se planean/cortan juntas en un GRUPO.
+        groups_enabled: groupsEnabled,
+        groups_count: 0,
+        grouped_orders: 0,
+        single_orders: 0,
       };
+      const byGroup = new Map(); // cut_group_id -> roll-up del grupo (sólo miembros en la vista)
 
       const byStatus = Object.fromEntries(STATUSES.map((s) => [s, { status: s, orders: 0, quantity: 0, cut: 0 }]));
       const byStage = Object.fromEntries(STAGES.map((s) => [s, { stage: s, orders: 0, quantity: 0, cut: 0, remaining: 0, over: 0 }]));
@@ -450,6 +927,64 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
         f.orders += 1; f.quantity += planned; f.length += num(row.total_length);
         byFabric.set(fabricKey, f);
 
+        // Per-group: los miembros del grupo que caen en esta vista.
+        const gid = row.cut_group_id != null ? Number(row.cut_group_id) : null;
+        if (gid != null) {
+          summary.grouped_orders += 1;
+          const g = byGroup.get(gid) || {
+            group_id: gid,
+            group_no: groupNo(gid),
+            group_by: row.group_by || null,
+            group_by_label: GROUP_BY_LABEL[row.group_by] || 'Grupo',
+            group_key: row.group_key || null,
+            members_in_view: 0,
+            members_total: null,
+            members: [],
+            work_orders: [],
+            customers: [],
+            styles: [],
+            fabrics: [],
+            colors: [],
+            first_cut_date: null,
+            last_completed_day: null,
+            priority: 'normal',
+            quantity: 0, amount_cut: 0, remaining: 0, over: 0,
+            marcadas: 0, marcadas_done: 0, marcadas_done_in_range: 0, pieces_done_in_range: 0,
+            _effSum: 0, _effCount: 0, _stages: [],
+          };
+          g.members_in_view += 1;
+          g.members.push({
+            id: row.id,
+            cut_no: cutNo(row.id),
+            work_order_no: row.work_order_no,
+            customer_po: row.customer_po,
+            color: row.color || null,
+            stage,
+            quantity: planned,
+            amount_cut: cut,
+          });
+          g.work_orders.push(row.work_order_no);
+          g.customers.push(row.customer_name);
+          g.styles.push(row.style_no || row.style_description);
+          g.fabrics.push([row.fabric_code, row.fabric].filter(Boolean).join(' '));
+          g.colors.push(row.color);
+          if (row.cut_date && (!g.first_cut_date || row.cut_date < g.first_cut_date)) g.first_cut_date = row.cut_date;
+          const lastDone = doneInRange.reduce((mx, x) => (x.day > mx ? x.day : mx), '');
+          if (lastDone && (!g.last_completed_day || lastDone > g.last_completed_day)) g.last_completed_day = lastDone;
+          if ((PRIORITY_RANK[row.priority] ?? 2) < (PRIORITY_RANK[g.priority] ?? 2)) g.priority = row.priority;
+          g.quantity += planned; g.amount_cut += cut; g.remaining += remaining; g.over += over;
+          g.marcadas += markers.length;
+          g.marcadas_done += marcadasDone;
+          g.marcadas_done_in_range += doneInRange.length;
+          g.pieces_done_in_range += doneInRange.reduce((s, x) => s + markerPieces(x.m), 0);
+          const ge = markerEfficiencyStats(markers);
+          g._effSum += ge.sum; g._effCount += ge.count;
+          g._stages.push(stage);
+          byGroup.set(gid, g);
+        } else {
+          summary.single_orders += 1;
+        }
+
         // Per-day
         const d = byDay.get(row.cut_date) || { day: row.cut_date, orders: 0, quantity: 0, cut: 0, remaining: 0, over: 0 };
         d.orders += 1; d.quantity += planned; d.cut += cut; d.remaining += remaining; d.over += over;
@@ -472,6 +1007,9 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
             over,
             status,
             stage,
+            cut_group_id: gid,
+            group_no: groupNo(gid),
+            group_by: gid != null ? row.group_by || null : null,
             verified_at: row.verified_at || null,
             verified_by: row.verified_by || null,
             panels: row.panels != null ? num(row.panels) : null,
@@ -507,6 +1045,46 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
         ? Math.round((summary.verified_orders / summary.total_orders) * 100)
         : 0;
 
+      // ---- Grupos ----------------------------------------------------------
+      // Cuántas órdenes tiene cada grupo en total (aunque algunas caigan fuera
+      // del rango), para avisar cuando la vista sólo muestra parte del grupo.
+      if (byGroup.size) {
+        const { rows: counts } = await client.query(
+          `SELECT cut_group_id, COUNT(*)::int AS n
+             FROM cut_orders
+            WHERE cut_group_id = ANY($1::bigint[])
+            GROUP BY cut_group_id`,
+          [[...byGroup.keys()]]
+        );
+        counts.forEach((c) => {
+          const g = byGroup.get(Number(c.cut_group_id));
+          if (g) g.members_total = c.n;
+        });
+      }
+      const groupList = [...byGroup.values()].map((g) => {
+        const { _effSum, _effCount, _stages, work_orders, customers, styles, fabrics, colors, ...rest } = g;
+        return {
+          ...rest,
+          stage: groupStageOf(_stages),
+          work_order_no: uniqJoin(work_orders),
+          customer_name: uniqJoin(customers),
+          style: uniqJoin(styles),
+          fabric: uniqJoin(fabrics),
+          color: uniqJoin(colors),
+          members: rest.members.sort((a, b) => a.id - b.id),
+          partial: g.members_total != null && g.members_total > g.members_in_view,
+          efficiency_avg: _effCount > 0 ? Math.round((_effSum / _effCount) * 10) / 10 : null,
+          marcadas_pending: Math.max(g.marcadas - g.marcadas_done, 0),
+          progress: g.quantity > 0 ? Math.min(Math.round((g.amount_cut / g.quantity) * 100), 100) : (g.amount_cut > 0 ? 100 : 0),
+        };
+      }).sort((a, b) =>
+        (byCompleted ? String(b.last_completed_day || '').localeCompare(String(a.last_completed_day || '')) : 0) ||
+        (PRIORITY_RANK[a.priority] ?? 2) - (PRIORITY_RANK[b.priority] ?? 2) ||
+        String(b.first_cut_date || '').localeCompare(String(a.first_cut_date || '')) ||
+        b.group_id - a.group_id
+      );
+      summary.groups_count = groupList.length;
+
       // ---- Marcadas completadas por día ------------------------------------
       // Independiente de cut_date: una marcada cuenta el día en que el
       // supervisor la completó (marker.completedAt), aunque la orden de corte
@@ -520,10 +1098,10 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
       const cConds = [`co.status <> 'cancelled'`, `co.markers::text LIKE '%completedAt%'`];
       if (statusFilter) { cParams.push(statusFilter); cConds.push(`co.status = $${cParams.length}`); }
       if (search) {
-        cParams.push(`%${search.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
-        const p = `$${cParams.length}`;
-        cConds.push(`(wo.work_order_no::text ILIKE ${p} OR wo.customer_po::text ILIKE ${p} OR co.id::text ILIKE ${p})`);
+        cParams.push(likeParam(search));
+        cConds.push(searchCond(`$${cParams.length}`, groupsEnabled));
       }
+      if (gCond) cConds.push(gCond);
       ({ rows: doneRows } = await client.query(`
         SELECT co.id, co.markers, wo.work_order_no, wo.customer_po, wo.customer_name
           FROM cut_orders co
@@ -574,6 +1152,7 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
       res.json({
         success: true,
         range: { startDate, endDate, allDates, dateBy: byCompleted ? 'completed' : 'cut_date' },
+        grouping,
         search: search || null,
         summary,
         byStatus: STATUSES.map((s) => byStatus[s]).filter((r) => r.orders > 0),
@@ -582,6 +1161,7 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
         byFabric: [...byFabric.values()].sort((a, b) => b.quantity - a.quantity),
         byDay: [...byDay.values()].sort((a, b) => (a.day < b.day ? -1 : 1)),
         byCompletedDay,
+        byGroup: groupList,
         detail,
       });
     } catch (err) {
@@ -593,14 +1173,15 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
   });
 
   // ---------------------------------------------------------------------------
-  // Desglose de UN corte, para el panel lateral del tablero:
-  //   GET /api/cut-orders/analytics/breakdown?id=123
-  //   -> { order, totals, sizes, markers, fabrics }
+  // Desglose para el panel lateral del tablero:
+  //   GET /api/cut-orders/analytics/breakdown?id=123     -> un corte
+  //   GET /api/cut-orders/analytics/breakdown?group=7    -> un GRUPO de cortes
+  //   -> { order, totals, sizes, markers, fabrics, group?, members? }
   //
   // Por talla: planeado, piezas en marcadas, paneles, cortado, restante.
   // Por marcada: paneles, piezas por panel, piezas totales, tallas, si está
-  // cerrada y cuándo. `to_jsonb(co)` evita tronar si alguna columna opcional
-  // (fabrics, priority, verified_at…) todavía no existe en esta base.
+  // cerrada y cuándo. Un corte que pertenece a un grupo trae `group` con sus
+  // órdenes hermanas; un grupo trae además `members` con el avance de cada una.
   // ---------------------------------------------------------------------------
   app.get('/api/cut-orders/analytics/breakdown', authenticateToken, async (req, res) => {
     const client = await pool.connect();
@@ -610,197 +1191,68 @@ function registerCutOrderAnalytics(app, { authenticateToken, pool, setSchema }) 
       if (!ALLOWED_ROLES.includes(req.user?.role)) {
         return res.status(403).json({ success: false, error: 'Access denied' });
       }
-      const id = parseInt(req.query.id, 10);
-      if (!id) return res.status(400).json({ success: false, error: 'Falta el id del corte' });
+      const groupsEnabled = await hasGroupCols(client);
 
-      const { rows } = await client.query(`
-        SELECT to_jsonb(co) AS co,
-               to_char(co.cut_date, 'YYYY-MM-DD') AS cut_day,
-               wo.work_order_no,
-               wo.customer_name,
-               wo.customer_po,
-               wo.style_description,
-               wo.style_code,
-               wo.color AS wo_color
-          FROM cut_orders co
-          JOIN work_orders wo ON wo.id = co.work_order_id
-         WHERE co.id = $1
-      `, [id]);
+      // ---- Un grupo ----------------------------------------------------------
+      const groupId = parseInt(req.query.group, 10);
+      if (groupId) {
+        if (!groupsEnabled) {
+          return res.status(400).json({ success: false, error: 'Esta base todavía no tiene agrupación de cortes' });
+        }
+        const { rows: grows } = await client.query(
+          `SELECT id, group_by, group_key, markers, created_by, created_at FROM cut_groups WHERE id = $1`,
+          [groupId]
+        );
+        if (!grows.length) return res.status(404).json({ success: false, error: 'Grupo no encontrado' });
+        const { rows: memberRows } = await client.query(
+          `${BREAKDOWN_SELECT} WHERE co.cut_group_id = $1 ORDER BY co.id`,
+          [groupId]
+        );
+        if (!memberRows.length) return res.status(404).json({ success: false, error: 'El grupo ya no tiene órdenes' });
+        return res.json({ success: true, ...buildGroupBreakdown(grows[0], memberRows) });
+      }
+
+      // ---- Un corte ----------------------------------------------------------
+      const id = parseInt(req.query.id, 10);
+      if (!id) return res.status(400).json({ success: false, error: 'Falta el id del corte o del grupo' });
+
+      const { rows } = await client.query(`${BREAKDOWN_SELECT} WHERE co.id = $1`, [id]);
       if (!rows.length) return res.status(404).json({ success: false, error: 'Corte no encontrado' });
 
-      const r = rows[0];
-      const co = r.co || {};
-      const row = co; // same field names as the list query (amount_cut, remaining_to_cut, verified_at…)
-      const sp = asArray(co.size_progress);
-      const markers = asArray(co.markers);
-      const planned = num(co.quantity);
-      const cut = cutOf(row, sp);
-      const remaining = remainingOf(row, sp, cut, planned);
-      const status = co.status || 'pending';
-      const stage = stageOf({ row, markers, planned, cut, remaining, status });
-
-      const spByTalla = {};
-      for (const s of sp) {
-        const t = String(s.talla || '').trim().toUpperCase();
-        if (t) spByTalla[t] = s;
-      }
-
-      // ---- Por talla -------------------------------------------------------
-      const sizes = new Map();
-      const sizeOf = (t) => {
-        if (!sizes.has(t)) {
-          sizes.set(t, {
-            talla: t,
-            planned: 0,          // pedido de la talla
-            marker_pieces: 0,    // piezas que traen las marcadas
-            panels: 0,           // paneles de las marcadas que tocan la talla
-            panels_done: 0,      // …de esas, las marcadas cerradas
-            cut: 0,              // piezas cortadas
-            remaining: 0,
-            over: 0,
-            markers: 0,          // en cuántas marcadas aparece
-            sp_panels: null,     // paneles que capturó el cortador (si los hay)
-          });
-        }
-        return sizes.get(t);
-      };
-
-      // Pedido por talla: size_progress manda; si no, la lista `sizes` del corte.
-      for (const s of sp) {
-        const t = String(s.talla || '').trim().toUpperCase();
-        if (!t) continue;
-        const cur = sizeOf(t);
-        const q = num(s.quantity), c = num(s.amountCut);
-        cur.planned += q;
-        cur.cut += c;
-        cur.remaining += s.remaining != null && s.remaining !== '' ? Math.max(num(s.remaining), 0) : Math.max(q - c, 0);
-        cur.over += Math.max(c - q, 0);
-        if (s.panels != null && s.panels !== '') cur.sp_panels = (cur.sp_panels || 0) + num(s.panels);
-      }
-      if (!sp.length) {
-        for (const s of asArray(co.sizes)) {
-          const t = String((s && (s.talla ?? s.size ?? s.size_code)) || '').trim().toUpperCase();
-          if (!t) continue;
-          sizeOf(t).planned += num(s.quantity ?? s.qty ?? s.pieces);
-        }
-      }
-
-      // Marcadas: paneles y piezas por talla.
-      let panelsTotal = 0, panelsDone = 0, markerPiecesTotal = 0, markersDone = 0;
-      const markerOut = markers.map((m, i) => {
-        const mPanels = num(m && m.panels);
-        const done = markerDone(m || {}, spByTalla, stage);
-        const lines = asArray(m && m.lines).map((l) => {
-          const perPanel = num(l.perPanel);
-          const pieces = l.pieces != null && l.pieces !== '' ? num(l.pieces) : mPanels * perPanel;
-          return { talla: String(l.talla || '').trim().toUpperCase(), perPanel, pieces };
-        }).filter((l) => l.talla);
-        const pieces = markerPieces(m || {});
-        const perPanelSum = m && m.piecesPerPanel != null && m.piecesPerPanel !== ''
-          ? num(m.piecesPerPanel)
-          : lines.reduce((s, l) => s + l.perPanel, 0);
-
-        panelsTotal += mPanels;
-        markerPiecesTotal += pieces;
-        if (done) { panelsDone += mPanels; markersDone += 1; }
-
-        const seen = new Set();
-        for (const l of lines) {
-          const cur = sizeOf(l.talla);
-          cur.marker_pieces += l.pieces;
-          if (!seen.has(l.talla)) {
-            // Un panel sirve a varias tallas: se cuenta una vez por marcada.
-            cur.panels += mPanels;
-            if (done) cur.panels_done += mPanels;
-            cur.markers += 1;
-            seen.add(l.talla);
-          }
-        }
-
-        return {
-          index: i + 1,
-          name: (m && m.name) || `Marcada ${i + 1}`,
-          panels: mPanels,
-          pieces_per_panel: perPanelSum,
-          pieces,
-          done,
-          completed_at: (m && m.completedAt) || null,
-          completed_day: m && m.completedAt ? localDay(m.completedAt) : null,
-          efficiency: m && m.efficiency != null && m.efficiency !== '' && num(m.efficiency) > 0 ? num(m.efficiency) : null,
-          length: m && m.length != null && m.length !== '' ? num(m.length) : null,
-          lines: lines.sort((a, b) => cmpTalla(a.talla, b.talla)),
+      const bd = buildBreakdown(rows[0]);
+      let group = null;
+      const gid = bd.order.cut_group_id;
+      if (groupsEnabled && gid) {
+        const [{ rows: grows }, { rows: sibs }] = await Promise.all([
+          client.query(`SELECT id, group_by, group_key FROM cut_groups WHERE id = $1`, [gid]),
+          client.query(
+            `SELECT co.id, co.status, wo.work_order_no, wo.customer_po
+               FROM cut_orders co
+               JOIN work_orders wo ON wo.id = co.work_order_id
+              WHERE co.cut_group_id = $1
+              ORDER BY co.id`,
+            [gid]
+          ),
+        ]);
+        const g = grows[0] || { id: gid };
+        group = {
+          id: Number(g.id),
+          group_no: groupNo(g.id),
+          group_by: g.group_by || null,
+          group_by_label: GROUP_BY_LABEL[g.group_by] || 'Grupo',
+          group_key: g.group_key || null,
+          members_count: sibs.length,
+          members: sibs.map((s) => ({
+            id: Number(s.id),
+            cut_no: cutNo(s.id),
+            work_order_no: s.work_order_no,
+            customer_po: s.customer_po,
+            status: s.status,
+            current: Number(s.id) === Number(bd.order.id),
+          })),
         };
-      });
-
-      // Sin size_progress: el pedido sale de las marcadas, y lo cortado de las
-      // marcadas cerradas (es lo único que de verdad pasó por la mesa).
-      const cutSource = sp.length ? 'size_progress' : (markers.length ? 'markers' : 'order');
-      for (const s of sizes.values()) {
-        if (!sp.length) {
-          if (!s.planned) s.planned = s.marker_pieces;
-          const doneHere = markerOut
-            .filter((m) => m.done)
-            .reduce((acc, m) => acc + m.lines.filter((l) => l.talla === s.talla).reduce((x, l) => x + l.pieces, 0), 0);
-          s.cut = doneHere;
-          s.remaining = Math.max(s.planned - s.cut, 0);
-          s.over = Math.max(s.cut - s.planned, 0);
-        }
-        // Paneles: las marcadas mandan; si no hay, lo que capturó el cortador.
-        if (!s.panels && s.sp_panels != null) s.panels = s.sp_panels;
-        s.progress = s.planned > 0 ? Math.min(Math.round((s.cut / s.planned) * 100), 100) : (s.cut > 0 ? 100 : 0);
-        delete s.sp_panels;
       }
-      const sizeList = [...sizes.values()].sort((a, b) => cmpTalla(a.talla, b.talla));
-
-      if (!panelsTotal && co.panels != null) panelsTotal = num(co.panels);
-      const eff = markerEfficiencyStats(markers);
-
-      res.json({
-        success: true,
-        order: {
-          id: co.id,
-          work_order_no: r.work_order_no,
-          customer_name: r.customer_name,
-          customer_po: r.customer_po,
-          style: co.style_no || r.style_code || r.style_description || null,
-          style_description: r.style_description || null,
-          color: co.color || r.wo_color || null,
-          cut_date: r.cut_day,
-          fabric: co.fabric || null,
-          fabric_code: co.fabric_code || null,
-          total_length: co.total_length != null ? num(co.total_length) : null,
-          status,
-          stage,
-          priority: co.priority || 'normal',
-          verified_at: co.verified_at || null,
-          verified_by: co.verified_by || null,
-          verification_notes: co.verification_notes || null,
-          notes: co.notes || null,
-        },
-        totals: {
-          planned,
-          cut,
-          remaining,
-          over: Math.max(cut - planned, 0),
-          progress: planned > 0 ? Math.min(Math.round((cut / planned) * 100), 100) : (cut > 0 ? 100 : 0),
-          panels: panelsTotal,
-          panels_done: panelsDone,
-          marker_pieces: markerPiecesTotal,
-          marcadas: markers.length,
-          marcadas_done: markersDone,
-          efficiency_avg: eff.avg,
-          sizes: sizeList.length,
-          cut_source: cutSource,
-        },
-        sizes: sizeList,
-        markers: markerOut,
-        fabrics: asArray(co.fabrics).map((f) => ({
-          name: f.name || null,
-          code: f.code || null,
-          yield: f.yield != null && f.yield !== '' ? num(f.yield) : null,
-          total_length: f.totalLength != null && f.totalLength !== '' ? num(f.totalLength) : null,
-        })),
-      });
+      res.json({ success: true, ...bd, group });
     } catch (err) {
       console.error('❌ Error fetching cut-order breakdown:', err.message);
       res.status(500).json({ success: false, error: err.message });
