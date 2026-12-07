@@ -417,6 +417,13 @@ function buildBreakdown(r) {
     },
     sizes: sizeList,
     markers: markerOut,
+    byFabric: fabricBreakdown({
+      options: orderFabricOptions(co),
+      members: [{ id: co.id, pedido: new Map(sizeList.map((s) => [s.talla, s.planned])), markers }],
+      physical: markers,
+      physicalDone: (_m, i) => markerOut[i].done,
+      copyDone: (c) => markerDone(c || {}, spByTalla, stage),
+    }),
     fabrics: asArray(co.fabrics).map((f) => ({
       name: f.name || null,
       code: f.code || null,
@@ -471,6 +478,154 @@ function markerShape(m) {
 // marcadas son las del plan del grupo (el trazo completo, con todos sus
 // paneles), y cada una está cerrada cuando todas las órdenes que llevan parte
 // de ella la verificaron.
+// ---- Por tela ----------------------------------------------------------------
+// Una CORTE con varias telas (cuerpo, forro, rib…) se planea COMPLETA en cada
+// tela: cada tela lleva sus propias marcadas por todo el pedido. Sumar las
+// telas juntas multiplica lo planeado (4 telas → 4× el pedido), así que el
+// desglose se arma por tela, igual que CutPlanning.
+const fup = (v) => (v ?? '').toString().trim().toUpperCase();
+const fabricKey = (f) => `${fup(f && f.name)}|${fup(f && f.code)}`;
+// Tela de la orden a la que pertenece una marcada (misma regla que CutPlanning).
+function markerFabricKey(m, options) {
+  const code = fup(m && m.fabricCode);
+  const name = fup(m && m.fabricName);
+  const hit = (code && options.find((o) => fup(o.code) === code))
+    || (!code && name && options.find((o) => fup(o.name) === name))
+    || (!code && !name && options.length === 1 ? options[0] : null);
+  return hit ? fabricKey(hit) : `X|${name}|${code}`;
+}
+// Telas de una orden: co.fabrics, o la tela representativa.
+function orderFabricOptions(co) {
+  const out = [];
+  const seen = new Set();
+  const push = (name, code, total_length = null) => {
+    const nm = (name ?? '').toString().trim();
+    const cd = (code ?? '').toString().trim();
+    if (!nm && !cd) return;
+    const k = fabricKey({ name: nm, code: cd });
+    if (seen.has(k)) {
+      const cur = out.find((o) => o.key === k);
+      if (cur && total_length != null) cur.total_length = (cur.total_length || 0) + total_length;
+      return;
+    }
+    seen.add(k);
+    out.push({ key: k, name: nm, code: cd, total_length });
+  };
+  asArray(co.fabrics).forEach((f) => push(f && f.name, f && f.code,
+    f && f.totalLength != null && f.totalLength !== '' ? num(f.totalLength) : null));
+  if (!out.length) push(co.fabric, co.fabric_code, co.total_length != null ? num(co.total_length) : null);
+  return out;
+}
+
+// members: [{ id, pedido: Map(talla → piezas), markers: [copias de esta orden] }]
+// physical: las marcadas del trazo (las del grupo, o las mismas de la orden)
+// physicalDone(m) / copyDone(copy, member): si la marcada está cerrada.
+function fabricBreakdown({ options, members, physical, physicalDone, copyDone }) {
+  const tabs = options.map((o) => ({ key: o.key, code: o.code || null, name: o.name || null, extra: false, total_length: o.total_length ?? null }));
+  const seen = new Set(tabs.map((t) => t.key));
+  const addExtra = (m) => {
+    const k = markerFabricKey(m, options);
+    if (seen.has(k)) return;
+    seen.add(k);
+    tabs.push({ key: k, code: (m && m.fabricCode) || null, name: (m && m.fabricName) || null, extra: true, total_length: null });
+  };
+  physical.forEach(addExtra);
+  members.forEach((mb) => mb.markers.forEach(addExtra));
+
+  const allTallas = new Set();
+  members.forEach((mb) => mb.pedido.forEach((_, t) => allTallas.add(t)));
+
+  return tabs.map((tab) => {
+    const inTab = (m) => markerFabricKey(m, options) === tab.key;
+    const sizes = new Map();
+    const sizeOf = (t) => {
+      if (!sizes.has(t)) sizes.set(t, { talla: t, planned: 0, panels: 0, panels_done: 0, marker_pieces: 0, cut: 0, remaining: 0, over: 0, markers: 0 });
+      return sizes.get(t);
+    };
+    allTallas.forEach((t) => sizeOf(t));
+
+    // Trazo físico: paneles por talla y marcadas.
+    let panels = 0, panelsDone = 0, markersN = 0, markersDone = 0, markerPieces_ = 0;
+    const markerIndexes = [];
+    physical.forEach((m, i) => {
+      if (!inTab(m)) return;
+      const { panels: p, tallaPanels } = markerShape(m);
+      const done = physicalDone(m, i);
+      markerIndexes.push(i + 1);
+      markersN += 1;
+      panels += p;
+      markerPieces_ += markerPieces(m);
+      if (done) { panelsDone += p; markersDone += 1; }
+      for (const [t, tp] of tallaPanels) {
+        const s = sizeOf(t);
+        s.panels += tp;
+        if (done) s.panels_done += tp;
+        s.markers += 1;
+      }
+    });
+
+    // Por orden: pedido, planeado (sus copias en esta tela) y cortado (copias cerradas).
+    const memberRows = members.map((mb) => {
+      const by = new Map();
+      const get = (t) => {
+        if (!by.has(t)) by.set(t, { talla: t, planned: mb.pedido.get(t) || 0, marker_pieces: 0, cut: 0 });
+        return by.get(t);
+      };
+      mb.pedido.forEach((_, t) => get(t));
+      mb.markers.forEach((c) => {
+        if (!inTab(c)) return;
+        const done = copyDone(c, mb);
+        for (const l of markerShape(c).out.lines) {
+          const x = get(l.talla);
+          x.marker_pieces += l.pieces;
+          if (done) x.cut += l.pieces;
+        }
+      });
+      const list = [...by.values()].sort((a, b) => cmpTalla(a.talla, b.talla));
+      list.forEach((x) => {
+        const s = sizeOf(x.talla);
+        s.planned += x.planned;
+        s.marker_pieces += x.marker_pieces;
+        s.cut += x.cut;
+        x.remaining = Math.max(x.planned - x.cut, 0);
+      });
+      return { id: mb.id, sizes: list };
+    });
+
+    for (const s of sizes.values()) {
+      s.remaining = Math.max(s.planned - s.cut, 0);
+      s.over = Math.max(s.cut - s.planned, 0);
+      s.progress = pctOf(s.cut, s.planned);
+    }
+    const sizeList = [...sizes.values()].sort((a, b) => cmpTalla(a.talla, b.talla));
+    const sum = (k) => sizeList.reduce((a, s) => a + s[k], 0);
+    // Cobertura del plan: piezas planeadas que caen dentro del pedido (como CutPlanning).
+    const covered = sizeList.reduce((a, s) => a + Math.min(s.marker_pieces, s.planned), 0);
+    const planned = sum('planned');
+    const cut = sum('cut');
+    return {
+      ...tab,
+      markers: markerIndexes, // índices (1-based) de `markers` que son de esta tela
+      sizes: sizeList,
+      members: memberRows,
+      totals: {
+        planned,
+        marker_pieces: sum('marker_pieces'),
+        covered,
+        plan_complete: planned > 0 && covered >= planned,
+        cut,
+        remaining: Math.max(planned - cut, 0),
+        over: sum('over'),
+        progress: pctOf(cut, planned),
+        panels,
+        panels_done: panelsDone,
+        marcadas: markersN,
+        marcadas_done: markersDone,
+      },
+    };
+  });
+}
+
 function buildGroupBreakdown(group, memberRows) {
   const members = memberRows.map((r) => buildBreakdown(r));
   const active = members.filter((bd) => bd.order.status !== 'cancelled');
@@ -644,6 +799,31 @@ function buildGroupBreakdown(group, memberRows) {
     sizes: sizeList,
     markers: markerOut,
     fabrics: [...fabrics.values()],
+    // Por tela: las telas de todas las órdenes; cada una cubre el pedido completo.
+    byFabric: (() => {
+      const opts = [];
+      const seenOpt = new Set();
+      pool.forEach((bd, k) => {
+        const row = memberRows[members.indexOf(bd)];
+        orderFabricOptions(row.co || {}).forEach((o) => {
+          const cur = opts.find((x) => x.key === o.key);
+          if (cur) { if (o.total_length != null) cur.total_length = (cur.total_length || 0) + o.total_length; return; }
+          if (!seenOpt.has(o.key)) { seenOpt.add(o.key); opts.push({ ...o }); }
+        });
+      });
+      return fabricBreakdown({
+        options: opts,
+        members: pool.map((bd) => ({
+          id: bd.order.id,
+          stage: bd.order.stage,
+          pedido: new Map(bd.sizes.map((x) => [x.talla, x.planned])),
+          markers: asArray(memberRows[members.indexOf(bd)].co?.markers),
+        })),
+        physical: groupMarkers,
+        physicalDone: (_m, i) => markerOut[i].done,
+        copyDone: (c, mb) => markerDone(c || {}, null, mb.stage),
+      });
+    })(),
     members: members
       .map((bd) => ({
         id: bd.order.id,
