@@ -3759,11 +3759,24 @@ function registerFabricWarehouse(app, deps) {
 
   app.get(`${BASE}/audits/summary`, authenticateToken, withClient(async (req, res, client) => {
     const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
+    // Totals count each container ONCE, with its most recent closed audit of the period:
+    // a re-audited container must not add its rolls twice, and an old result that was
+    // already corrected must not pull the accuracy down. «audits» is still every audit.
+    // The accuracy is of the audited containers only (a sample), so «stock» is sent too:
+    // the rolls in the whole warehouse, for the screen to show how much was checked.
     const tot = (await client.query(
-      `SELECT COUNT(*)::int AS audits, COALESCE(SUM(found),0)::int AS found, COALESCE(SUM(missing),0)::int AS missing,
+      `WITH period AS (
+         SELECT * FROM fabric_inventory_audits
+          WHERE status = 'closed' AND finished_at >= now() - ($1 || ' days')::interval),
+       last AS (
+         SELECT DISTINCT ON (box_id) box_id, found, missing, extra, unknown, expected
+           FROM period ORDER BY box_id, finished_at DESC)
+       SELECT (SELECT COUNT(*)::int FROM period) AS audits,
+              COALESCE(SUM(found),0)::int AS found, COALESCE(SUM(missing),0)::int AS missing,
               COALESCE(SUM(extra),0)::int AS extra, COALESCE(SUM(unknown),0)::int AS unknown,
-              COALESCE(SUM(expected),0)::int AS expected, COUNT(DISTINCT box_id)::int AS boxes
-         FROM fabric_inventory_audits WHERE status = 'closed' AND finished_at >= now() - ($1 || ' days')::interval`, [String(days)])).rows[0];
+              COALESCE(SUM(expected),0)::int AS expected, COUNT(*)::int AS boxes,
+              (SELECT COUNT(*)::int FROM fabric_rolls WHERE status = 'in_stock' AND box_id IS NOT NULL) AS stock
+         FROM last`, [String(days)])).rows[0];
     const denom = tot.found + tot.missing + tot.extra + tot.unknown;
     // Every placed container with its last closed audit.
     const boxes = (await client.query(
