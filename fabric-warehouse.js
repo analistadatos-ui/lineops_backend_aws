@@ -3759,25 +3759,36 @@ function registerFabricWarehouse(app, deps) {
 
   app.get(`${BASE}/audits/summary`, authenticateToken, withClient(async (req, res, client) => {
     const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
-    // Totals count each container ONCE, with its most recent closed audit of the period:
-    // a re-audited container must not add its rolls twice, and an old result that was
-    // already corrected must not pull the accuracy down. «audits» is still every audit.
-    // The accuracy is of the audited containers only (a sample), so «stock» is sent too:
-    // the rolls in the whole warehouse, for the screen to show how much was checked.
+    // Inventory accuracy of the WHOLE warehouse, by roll:
+    //   every placed container counts ONCE —
+    //     audited in the period → its most recent closed audit (found / missing / extra / unknown)
+    //     not audited           → all its in-stock rolls are «unverified» (not confirmed)
+    //   accuracy = found ÷ (found + missing + extra + unknown + unverified)
+    // So it only reaches 100% when every container has been audited in the period and
+    // every roll matched. A re-audited container does not add its rolls twice.
+    // «sample_accuracy» = accuracy of the audited containers only (found ÷ audited rolls).
     const tot = (await client.query(
       `WITH period AS (
          SELECT * FROM fabric_inventory_audits
           WHERE status = 'closed' AND finished_at >= now() - ($1 || ' days')::interval),
        last AS (
          SELECT DISTINCT ON (box_id) box_id, found, missing, extra, unknown, expected
-           FROM period ORDER BY box_id, finished_at DESC)
+           FROM period ORDER BY box_id, finished_at DESC),
+       placed AS (
+         SELECT b.id,
+                (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS stored
+           FROM fabric_boxes b JOIN fabric_locations l ON l.id = b.location_id)
        SELECT (SELECT COUNT(*)::int FROM period) AS audits,
-              COALESCE(SUM(found),0)::int AS found, COALESCE(SUM(missing),0)::int AS missing,
-              COALESCE(SUM(extra),0)::int AS extra, COALESCE(SUM(unknown),0)::int AS unknown,
-              COALESCE(SUM(expected),0)::int AS expected, COUNT(*)::int AS boxes,
-              (SELECT COUNT(*)::int FROM fabric_rolls WHERE status = 'in_stock' AND box_id IS NOT NULL) AS stock
-         FROM last`, [String(days)])).rows[0];
-    const denom = tot.found + tot.missing + tot.extra + tot.unknown;
+              COALESCE(SUM(la.found),0)::int AS found, COALESCE(SUM(la.missing),0)::int AS missing,
+              COALESCE(SUM(la.extra),0)::int AS extra, COALESCE(SUM(la.unknown),0)::int AS unknown,
+              COALESCE(SUM(la.expected),0)::int AS expected, COUNT(la.box_id)::int AS boxes,
+              COALESCE(SUM(p.stored),0)::int AS stock,
+              COALESCE(SUM(CASE WHEN la.box_id IS NULL THEN p.stored ELSE 0 END),0)::int AS unverified
+         FROM placed p LEFT JOIN last la ON la.box_id = p.id`, [String(days)])).rows[0];
+    const audited_rolls = tot.found + tot.missing + tot.extra + tot.unknown;
+    const denom = audited_rolls + tot.unverified;
+    tot.audited_rolls = audited_rolls;
+    tot.sample_accuracy = audited_rolls ? Math.round((tot.found / audited_rolls) * 1000) / 10 : null;
     // Every placed container with its last closed audit.
     const boxes = (await client.query(
       `SELECT b.id, b.code, l.code AS location_code, c.code AS container_code,
