@@ -539,6 +539,8 @@ function buildGroupBreakdown(group, memberRows) {
         work_order_no: bd.order.work_order_no,
         pieces: markerPieces(c),
         done: markerDone(c, null, bd.order.stage),
+        // Piezas por talla que esta orden se lleva del trazo.
+        lines: markerShape(c).out.lines.map((l) => ({ talla: l.talla, panels: l.panels, pieces: l.pieces })),
       })),
       completed_at: done ? completedAt : null,
       completed_day: done && completedAt ? localDay(completedAt) : null,
@@ -661,6 +663,11 @@ function buildGroupBreakdown(group, memberRows) {
         progress: bd.totals.progress,
         marcadas: bd.totals.marcadas,
         marcadas_done: bd.totals.marcadas_done,
+        marker_pieces: bd.totals.marker_pieces,
+        // Reparto por talla: pedido, planeado en marcadas y cortado de esta orden.
+        sizes: bd.sizes.map((x) => ({
+          talla: x.talla, planned: x.planned, marker_pieces: x.marker_pieces, cut: x.cut, remaining: x.remaining,
+        })),
         verified_at: bd.order.verified_at,
         verified_by: bd.order.verified_by,
       }))
