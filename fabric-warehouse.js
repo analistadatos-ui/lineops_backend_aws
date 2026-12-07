@@ -2704,6 +2704,7 @@ function registerFabricWarehouse(app, deps) {
                         'reserved', s.reserved, 'stored', s.stored, 'inspection', s.inspection,
                         'yards', s.yards, 'meters', s.meters,
                         'aged', s.aged, 'oldest_days', s.oldest_days,
+                        'inspected', s.inspected, 'inspected_aged', s.inspected_aged,
                         'main_fabric', s.main_fabric, 'fabrics', s.fabrics)
                       ORDER BY l.sort_order, l.code)
                  FROM fabric_locations l
@@ -2715,6 +2716,11 @@ function registerFabricWarehouse(app, deps) {
                           COALESCE(SUM(r.yards)  FILTER (WHERE r.status = 'in_stock'), 0) AS yards,
                           COALESCE(SUM(r.meters) FILTER (WHERE r.status = 'in_stock'), 0) AS meters,
                           COUNT(*) FILTER (WHERE r.status = 'in_stock' AND r.received_at <= now() - make_interval(days => $1))::int AS aged,
+                          -- stored rolls that came back from inspection (approved or rejected);
+                          -- they are part of «stored» and get their own color on the map
+                          COUNT(*) FILTER (WHERE r.status = 'in_stock' AND r.inspection_result IS NOT NULL)::int AS inspected,
+                          COUNT(*) FILTER (WHERE r.status = 'in_stock' AND r.inspection_result IS NOT NULL
+                                             AND r.received_at <= now() - make_interval(days => $1))::int AS inspected_aged,
                           MAX(FLOOR(EXTRACT(EPOCH FROM (now() - r.received_at)) / 86400))
                             FILTER (WHERE r.status = 'in_stock')::int AS oldest_days,
                           mode() WITHIN GROUP (ORDER BY r.fabric_name)
