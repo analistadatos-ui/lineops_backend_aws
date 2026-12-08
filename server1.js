@@ -7209,6 +7209,20 @@ const requireSupervisor = (req, res, next) => {
   next();
 };
 
+// Reuse results for 30s per endpoint+date (per Lambda instance)
+const microCache = new Map();
+const cached = (ttlMs) => (req, res, next) => {
+  const key = req.path + "?" + (req.query.date || "");
+  const hit = microCache.get(key);
+  if (hit && Date.now() - hit.t < ttlMs) return res.json(hit.body);
+  const send = res.json.bind(res);
+  res.json = (body) => {
+    if (body?.success) microCache.set(key, { t: Date.now(), body });
+    return send(body);
+  };
+  next();
+};
+
 /**
  * GET /api/supervisor/summary?date=YYYY-MM-DD
  * Returns global totals for the selected date
