@@ -4660,13 +4660,13 @@ function registerFabricWarehouse(app, deps) {
   //                said about it (found / found by color count / extra / missing /
   //                arrived after the audit / never audited)
   //   differences  missing, extra and unknown rolls of those last audits
-  // Control interno: the container counts are shown (as in the rest of its screens),
-  // but the roll list of a container is shown only for containers it finished auditing
-  // in the last CI_RELABEL_DAYS days and is not auditing again right now — the same
-  // rule as the roll labels, so a report never reveals which rolls the next blind count
-  // should find. .env CI_REPORT_ALL_ROLLS=true lists every roll for control interno too.
-  // With CI_BLIND_COUNT on, control interno also gets no roll counts of other containers.
-  const CI_REPORT_ALL_ROLLS = String(process.env.CI_REPORT_ALL_ROLLS || "").trim().toLowerCase() === "true";
+  // Control interno gets the full report: every container with its rolls and fabric
+  // details (tela, color, código de tela, proveedor, código de proveedor).
+  // .env CI_REPORT_BLIND=true brings back the blind-count limit for control interno:
+  // the roll list only for containers it finished auditing in the last CI_RELABEL_DAYS
+  // days and is not auditing again (the rule of the roll labels), and — with
+  // CI_BLIND_COUNT on — no roll counts of the other containers.
+  const CI_REPORT_BLIND = String(process.env.CI_REPORT_BLIND || "").trim().toLowerCase() === "true";
   const AUDIT_KIND_TEXT = { almacen: "Almacén", recurrente: "Recurrente", espontanea: "Espontánea", reetiquetado: "Reetiquetado" };
   const AUDIT_RESULT_TEXT = {
     found: "Encontrado", missing: "Faltante", extra: "Sobrante", unknown: "Etiqueta desconocida",
@@ -4744,8 +4744,9 @@ function registerFabricWarehouse(app, deps) {
     // Which containers may show their roll list (see the note above).
     const ci = isCI(req);
     const mine = ci ? await myRecentAudited(client, req.user.id) : null;
-    const showRolls = (b) => !ci || CI_REPORT_ALL_ROLLS || (mine.has(String(b.box_id)) && !b.my_open_audit_id);
-    const hideCounts = (b) => CI_BLIND_COUNT && ci && !mine.has(String(b.box_id));
+    const blind = ci && CI_REPORT_BLIND;
+    const showRolls = (b) => !blind || (mine.has(String(b.box_id)) && !b.my_open_audit_id);
+    const hideCounts = (b) => blind && CI_BLIND_COUNT && !mine.has(String(b.box_id));
 
     for (const b of boxes) {
       b.yards = Number(b.yards); b.meters = Number(b.meters);
@@ -4769,6 +4770,7 @@ function registerFabricWarehouse(app, deps) {
       `SELECT r.id, r.box_id, r.roll_no, r.po_number, r.supplier, r.supplier_code, r.fabric_item_number,
               r.fabric_name, r.fabric_type, r.color, r.lot, r.yards, r.meters, r.width, r.width_unit,
               r.weight, r.weight_unit, r.weight_gsm, r.composition, r.customer, r.item_sku_code,
+              r.month_buy, r.size, r.purchase_term, r.import_ref, r.remarks, r.status,
               r.inspection_result, r.received_at,
               to_char(r.arrival_date, 'YYYY-MM-DD') AS arrival_date,
               CASE WHEN r.received_at IS NOT NULL
@@ -4783,7 +4785,8 @@ function registerFabricWarehouse(app, deps) {
     const items = auditIds.length ? (await client.query(
       `SELECT i.audit_id, i.roll_id, i.roll_no, i.expected, i.result, i.counted, i.count_color, i.yards,
               i.system_status, i.system_box_code, i.system_location_code, i.fixed_at, i.scanned_at,
-              r.fabric_name, r.color, r.lot, r.po_number, r.status AS status_now, bn.code AS box_now
+              r.fabric_name, r.color, r.lot, r.po_number, r.supplier, r.supplier_code, r.fabric_item_number,
+              r.status AS status_now, bn.code AS box_now
          FROM fabric_inventory_audit_items i
          LEFT JOIN fabric_rolls r  ON r.id = i.roll_id
          LEFT JOIN fabric_boxes bn ON bn.id = r.box_id
@@ -4821,6 +4824,7 @@ function registerFabricWarehouse(app, deps) {
           result: i.result, result_text: i.counted && i.result === "unknown" ? `Sobrante contado (${i.count_color || "sin color"})` : AUDIT_RESULT_TEXT[i.result],
           roll_no: i.counted && i.result === "unknown" ? null : i.roll_no,
           fabric_name: i.fabric_name, color: i.color || i.count_color, lot: i.lot, po_number: i.po_number,
+          fabric_item_number: i.fabric_item_number, supplier: i.supplier, supplier_code: i.supplier_code,
           yards: i.yards == null ? null : Number(i.yards),
           system_then: i.system_status ? `${AUDIT_STATUS_TEXT[i.system_status] || i.system_status}${i.system_box_code ? ` · ${i.system_box_code}` : ""}` : null,
           status_now: i.status_now ? AUDIT_STATUS_TEXT[i.status_now] || i.status_now : null,
@@ -4864,7 +4868,7 @@ function registerFabricWarehouse(app, deps) {
       scope: { division, box: boxCode },
       generated_at: new Date().toISOString(),
       generated_by: req.user?.full_name || req.user?.username || null,
-      roll_detail: !ci || CI_REPORT_ALL_ROLLS ? "all" : "audited_only",
+      roll_detail: blind ? "audited_only" : "all",
       relabel_days: CI_RELABEL_DAYS,
       boxes,
       divisions: [...divMap.values()].map(finish),
