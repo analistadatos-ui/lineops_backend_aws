@@ -921,6 +921,8 @@ const RESTRICTED_ROLES = {
     { method: "POST", path: /^\/api\/fabric-warehouse\/audits(\/\d+\/(scan|finish|cancel|count))?$/ },
     { method: "GET",  path: /^\/api\/fabric-warehouse\/roll-labels\/(boxes|box\/\d+)$/ },
     { method: "POST", path: /^\/api\/fabric-warehouse\/roll-labels\/box\/\d+\/verify$/ },
+    // Almacén de Tela › Reporte de inventario (Excel): container codes + the report
+    { method: "GET",  path: /^\/api\/fabric-warehouse\/reports\/inventory(\/scopes)?$/ },
   ],
 };
 

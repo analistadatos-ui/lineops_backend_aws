@@ -4613,6 +4613,8 @@ function registerFabricWarehouse(app, deps) {
   // ======================================================================
   //  INVENTORY REPORT — what is in the warehouse now + the last audit count
   // ======================================================================
+  // Control interno: server.js (RESTRICTED_ROLES.control_internal) must allow
+  //   GET /api/fabric-warehouse/reports/inventory(/scopes)
   // GET /reports/inventory                → the whole warehouse
   // GET /reports/inventory?division=A     → one division (A–E)
   // GET /reports/inventory?box=F12        → one container
@@ -4638,6 +4640,21 @@ function registerFabricWarehouse(app, deps) {
   const AUDIT_RESULT_TEXT = {
     found: "Encontrado", missing: "Faltante", extra: "Sobrante", unknown: "Etiqueta desconocida",
   };
+
+  // What the report can be asked for: division codes and the containers on a spot.
+  // Codes only, no roll counts (safe for control interno under CI_BLIND_COUNT).
+  //   GET /reports/inventory/scopes → { divisions: ["A",…], boxes: [{ code, location_code, division_code }] }
+  app.get(`${BASE}/reports/inventory/scopes`, authenticateToken, withClient(async (req, res, client) => {
+    const { rows } = await client.query(
+      `SELECT b.code, l.code AS location_code, c.code AS division_code
+         FROM fabric_boxes b
+         JOIN fabric_locations  l ON l.id = b.location_id
+         JOIN fabric_containers c ON c.id = l.container_id AND c.is_active
+        WHERE b.is_active
+        ORDER BY c.code, b.code`
+    );
+    res.json({ success: true, divisions: [...new Set(rows.map((r) => r.division_code))], boxes: rows });
+  }));
 
   app.get(`${BASE}/reports/inventory`, authenticateToken, withClient(async (req, res, client) => {
     const division = str(req.query.division) ? String(req.query.division).trim().toUpperCase() : null;
