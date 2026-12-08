@@ -4611,6 +4611,222 @@ function registerFabricWarehouse(app, deps) {
   }));
 
   // ======================================================================
+  //  INVENTORY REPORT — what is in the warehouse now + the last audit count
+  // ======================================================================
+  // GET /reports/inventory                → the whole warehouse
+  // GET /reports/inventory?division=A     → one division (A–E)
+  // GET /reports/inventory?box=F12        → one container
+  // The screen builds the Excel from this answer:
+  //   boxes        one row per container: rolls in the system now (in stock, reserved,
+  //                at inspection, yards, meters) + its LAST CLOSED AUDIT: code, kind,
+  //                date, who, rolls the system had when it started (expected), rolls
+  //                counted (found + extra + unknown), found / missing / extra / unknown,
+  //                difference (counted − expected) and accuracy
+  //   divisions    the same totals per division
+  //   rolls        every in-stock roll, with what the last audit of its container
+  //                said about it (found / found by color count / extra / missing /
+  //                arrived after the audit / never audited)
+  //   differences  missing, extra and unknown rolls of those last audits
+  // Control interno: the container counts are shown (as in the rest of its screens),
+  // but the roll list of a container is shown only for containers it finished auditing
+  // in the last CI_RELABEL_DAYS days and is not auditing again right now — the same
+  // rule as the roll labels, so a report never reveals which rolls the next blind count
+  // should find. .env CI_REPORT_ALL_ROLLS=true lists every roll for control interno too.
+  // With CI_BLIND_COUNT on, control interno also gets no roll counts of other containers.
+  const CI_REPORT_ALL_ROLLS = String(process.env.CI_REPORT_ALL_ROLLS || "").trim().toLowerCase() === "true";
+  const AUDIT_KIND_TEXT = { almacen: "Almacén", recurrente: "Recurrente", espontanea: "Espontánea", reetiquetado: "Reetiquetado" };
+  const AUDIT_RESULT_TEXT = {
+    found: "Encontrado", missing: "Faltante", extra: "Sobrante", unknown: "Etiqueta desconocida",
+  };
+
+  app.get(`${BASE}/reports/inventory`, authenticateToken, withClient(async (req, res, client) => {
+    const division = str(req.query.division) ? String(req.query.division).trim().toUpperCase() : null;
+    const boxCode = str(req.query.box) ? normBox(req.query.box) : null;
+
+    const params = [];
+    const where = [`b.is_active`, `(c.id IS NULL OR c.is_active)`];
+    // A container that is not on a spot is listed only when it still holds rolls.
+    where.push(`(b.location_id IS NOT NULL OR s.stored + s.reserved + s.inspection > 0)`);
+    if (division) { params.push(division); where.push(`UPPER(c.code) = $${params.length}`); }
+    if (boxCode) { params.push(boxCode); where.push(`UPPER(b.code) = $${params.length}`); }
+
+    const boxes = (await client.query(
+      `SELECT b.id AS box_id, b.code AS box_code, l.code AS location_code,
+              c.code AS division_code, c.name AS division_name,
+              COALESCE(b.capacity, l.capacity) AS capacity, b.end_labeled_at,
+              s.stored, s.reserved, s.inspection, s.yards, s.meters,
+              la.id AS audit_id, la.audit_code, la.kind AS audit_kind, la.finished_at AS audit_at,
+              COALESCE(uf.full_name, us.full_name) AS audit_by,
+              la.expected AS audit_expected, la.found AS audit_found, la.missing AS audit_missing,
+              la.extra AS audit_extra, la.unknown AS audit_unknown, la.accuracy AS audit_accuracy,
+              la.yards_expected AS audit_yards_expected, la.yards_found AS audit_yards_found,
+              (SELECT COUNT(*)::int FROM fabric_inventory_audit_items i
+                WHERE i.audit_id = la.id AND i.counted) AS audit_counted_by_color,
+              (SELECT COUNT(*)::int FROM fabric_inventory_audits o
+                WHERE o.box_id = b.id AND o.status = 'closed') AS audits_total,
+              (SELECT o.id FROM fabric_inventory_audits o
+                WHERE o.box_id = b.id AND o.status = 'open' AND o.started_by = $${params.length + 1}
+                ORDER BY o.id DESC LIMIT 1) AS my_open_audit_id
+         FROM fabric_boxes b
+         LEFT JOIN fabric_locations  l ON l.id = b.location_id
+         LEFT JOIN fabric_containers c ON c.id = l.container_id
+         CROSS JOIN LATERAL (
+           SELECT COUNT(*) FILTER (WHERE r.status = 'in_stock')::int      AS stored,
+                  COUNT(*) FILTER (WHERE r.status = 'assigned')::int      AS reserved,
+                  COUNT(*) FILTER (WHERE r.status = 'at_inspection')::int AS inspection,
+                  COALESCE(SUM(r.yards)  FILTER (WHERE r.status = 'in_stock'), 0) AS yards,
+                  COALESCE(SUM(r.meters) FILTER (WHERE r.status = 'in_stock'), 0) AS meters
+             FROM fabric_rolls r WHERE r.box_id = b.id
+         ) s
+         LEFT JOIN LATERAL (SELECT * FROM fabric_inventory_audits a
+                             WHERE a.box_id = b.id AND a.status = 'closed'
+                             ORDER BY a.finished_at DESC LIMIT 1) la ON TRUE
+         LEFT JOIN users us ON us.id = la.started_by
+         LEFT JOIN users uf ON uf.id = la.finished_by
+        WHERE ${where.join(" AND ")}
+        ORDER BY c.code NULLS LAST, l.sort_order, l.code, b.code`,
+      [...params, req.user?.id || 0]
+    )).rows;
+
+    if (!boxes.length) {
+      if (boxCode) return fail(res, 404, `${boxCode} no existe o no tiene lugar ni rollos.`);
+      if (division) return fail(res, 404, `La división ${division} no existe o no tiene contenedores.`);
+    }
+
+    // Which containers may show their roll list (see the note above).
+    const ci = isCI(req);
+    const mine = ci ? await myRecentAudited(client, req.user.id) : null;
+    const showRolls = (b) => !ci || CI_REPORT_ALL_ROLLS || (mine.has(String(b.box_id)) && !b.my_open_audit_id);
+    const hideCounts = (b) => CI_BLIND_COUNT && ci && !mine.has(String(b.box_id));
+
+    for (const b of boxes) {
+      b.yards = Number(b.yards); b.meters = Number(b.meters);
+      b.audit_kind_text = b.audit_kind ? AUDIT_KIND_TEXT[b.audit_kind] || b.audit_kind : null;
+      // Rolls physically counted in the audit: scanned in the container (found + extra
+      // + unknown label) plus the ones counted by color.
+      b.audit_counted = b.audit_id ? (b.audit_found || 0) + (b.audit_extra || 0) + (b.audit_unknown || 0) : null;
+      b.audit_difference = b.audit_id ? b.audit_counted - (b.audit_expected || 0) : null;
+      b.audit_accuracy = b.audit_accuracy == null ? null : Number(b.audit_accuracy);
+      b.audit_yards_expected = b.audit_yards_expected == null ? null : Number(b.audit_yards_expected);
+      b.audit_yards_found = b.audit_yards_found == null ? null : Number(b.audit_yards_found);
+      b.days_since_audit = b.audit_at ? Math.floor((Date.now() - new Date(b.audit_at).getTime()) / 86400000) : null;
+      b.rolls_listed = showRolls(b);
+      if (hideCounts(b)) Object.assign(b, { stored: null, reserved: null, inspection: null, yards: null, meters: null });
+      delete b.my_open_audit_id;
+    }
+
+    // In-stock rolls of the containers that may show them.
+    const listed = boxes.filter((b) => b.rolls_listed);
+    const rolls = listed.length ? (await client.query(
+      `SELECT r.id, r.box_id, r.roll_no, r.po_number, r.supplier, r.supplier_code, r.fabric_item_number,
+              r.fabric_name, r.fabric_type, r.color, r.lot, r.yards, r.meters, r.width, r.width_unit,
+              r.weight, r.weight_unit, r.weight_gsm, r.composition, r.customer, r.item_sku_code,
+              r.inspection_result, r.received_at,
+              to_char(r.arrival_date, 'YYYY-MM-DD') AS arrival_date,
+              CASE WHEN r.received_at IS NOT NULL
+                   THEN FLOOR(EXTRACT(EPOCH FROM (now() - r.received_at)) / 86400)::int END AS days_in_stock
+         FROM fabric_rolls r
+        WHERE r.box_id = ANY($1::bigint[]) AND r.status = 'in_stock'
+        ORDER BY r.box_id, r.color NULLS LAST, r.roll_no
+        LIMIT 20000`, [listed.map((b) => b.box_id)])).rows : [];
+
+    // Items of the last audits (roll results + the differences sheet).
+    const auditIds = boxes.filter((b) => b.audit_id).map((b) => b.audit_id);
+    const items = auditIds.length ? (await client.query(
+      `SELECT i.audit_id, i.roll_id, i.roll_no, i.expected, i.result, i.counted, i.count_color, i.yards,
+              i.system_status, i.system_box_code, i.system_location_code, i.fixed_at, i.scanned_at,
+              r.fabric_name, r.color, r.lot, r.po_number, r.status AS status_now, bn.code AS box_now
+         FROM fabric_inventory_audit_items i
+         LEFT JOIN fabric_rolls r  ON r.id = i.roll_id
+         LEFT JOIN fabric_boxes bn ON bn.id = r.box_id
+        WHERE i.audit_id = ANY($1::bigint[])`, [auditIds])).rows : [];
+    const itemOf = new Map(items.filter((i) => i.roll_id).map((i) => [`${i.audit_id}|${i.roll_id}`, i]));
+    const boxById = new Map(boxes.map((b) => [String(b.box_id), b]));
+    const boxOrder = new Map(boxes.map((b, i) => [String(b.box_id), i]));
+    rolls.sort((a, b) => boxOrder.get(String(a.box_id)) - boxOrder.get(String(b.box_id)));
+
+    const outRolls = rolls.map((r) => {
+      const b = boxById.get(String(r.box_id));
+      const it = b?.audit_id ? itemOf.get(`${b.audit_id}|${r.id}`) : null;
+      let audit_result;
+      if (!b?.audit_id) audit_result = "Sin auditoría";
+      else if (!it) audit_result = new Date(r.received_at || 0) > new Date(b.audit_at) ? "Entró después de la auditoría" : "No estaba en la auditoría";
+      else if (it.result === "found") audit_result = it.counted ? "Encontrado (conteo por color)" : "Encontrado";
+      else audit_result = AUDIT_RESULT_TEXT[it.result] || it.result;
+      return {
+        ...r, yards: r.yards == null ? null : Number(r.yards), meters: r.meters == null ? null : Number(r.meters),
+        division_code: b?.division_code || null, location_code: b?.location_code || null, box_code: b?.box_code || null,
+        audit_code: b?.audit_code || null, audit_at: b?.audit_at || null, audit_result,
+      };
+    });
+
+    // Differences of the last audits, per container. Control interno already opens any
+    // closed audit with its result, so this list is not limited.
+    const auditBox = new Map(boxes.filter((b) => b.audit_id).map((b) => [String(b.audit_id), b]));
+    const differences = items
+      .filter((i) => ["missing", "extra", "unknown"].includes(i.result))
+      .map((i) => {
+        const b = auditBox.get(String(i.audit_id));
+        return {
+          division_code: b?.division_code || null, location_code: b?.location_code || null, box_code: b?.box_code || null,
+          audit_code: b?.audit_code || null, audit_at: b?.audit_at || null,
+          result: i.result, result_text: i.counted && i.result === "unknown" ? `Sobrante contado (${i.count_color || "sin color"})` : AUDIT_RESULT_TEXT[i.result],
+          roll_no: i.counted && i.result === "unknown" ? null : i.roll_no,
+          fabric_name: i.fabric_name, color: i.color || i.count_color, lot: i.lot, po_number: i.po_number,
+          yards: i.yards == null ? null : Number(i.yards),
+          system_then: i.system_status ? `${AUDIT_STATUS_TEXT[i.system_status] || i.system_status}${i.system_box_code ? ` · ${i.system_box_code}` : ""}` : null,
+          status_now: i.status_now ? AUDIT_STATUS_TEXT[i.status_now] || i.status_now : null,
+          box_now: i.box_now || null,
+          fixed: !!i.fixed_at,
+        };
+      })
+      .sort((a, b) => String(a.box_code).localeCompare(String(b.box_code)) || a.result.localeCompare(b.result) || String(a.roll_no).localeCompare(String(b.roll_no)));
+
+    // Totals per division (and for the whole scope).
+    const add = (t, b) => {
+      t.boxes++;
+      if (b.stored != null) { t.stored += b.stored; t.reserved += b.reserved; t.inspection += b.inspection; t.yards += b.yards; t.meters += b.meters; }
+      if (b.audit_id) {
+        t.audited++;
+        t.audit_expected += b.audit_expected || 0; t.audit_counted += b.audit_counted || 0;
+        t.audit_found += b.audit_found || 0; t.audit_missing += b.audit_missing || 0;
+        t.audit_extra += b.audit_extra || 0; t.audit_unknown += b.audit_unknown || 0;
+      }
+      return t;
+    };
+    const blank = (code, name) => ({ division_code: code, division_name: name, boxes: 0, audited: 0, stored: 0, reserved: 0, inspection: 0,
+      yards: 0, meters: 0, audit_expected: 0, audit_counted: 0, audit_found: 0, audit_missing: 0, audit_extra: 0, audit_unknown: 0 });
+    const finish = (t) => {
+      const den = t.audit_found + t.audit_missing + t.audit_extra + t.audit_unknown;
+      t.audit_difference = t.audit_counted - t.audit_expected;
+      t.audit_accuracy = den ? Math.round((t.audit_found / den) * 1000) / 10 : null;
+      t.yards = round(t.yards); t.meters = round(t.meters);
+      return t;
+    };
+    const divMap = new Map();
+    for (const b of boxes) {
+      const k = b.division_code || "Sin lugar";
+      if (!divMap.has(k)) divMap.set(k, blank(k, b.division_name || null));
+      add(divMap.get(k), b);
+    }
+    const totals = finish(boxes.reduce((t, b) => add(t, b), blank("TOTAL", null)));
+
+    res.json({
+      success: true,
+      scope: { division, box: boxCode },
+      generated_at: new Date().toISOString(),
+      generated_by: req.user?.full_name || req.user?.username || null,
+      roll_detail: !ci || CI_REPORT_ALL_ROLLS ? "all" : "audited_only",
+      relabel_days: CI_RELABEL_DAYS,
+      boxes,
+      divisions: [...divMap.values()].map(finish),
+      totals,
+      rolls: outRolls,
+      differences,
+    });
+  }));
+
+  // ======================================================================
   //  RECONCILIATION: requested from Skytex  vs  received (scanned)
   // ======================================================================
   // GET /reconciliation?days=60&po=
