@@ -4545,9 +4545,14 @@ function registerFabricWarehouse(app, deps) {
   };
 
   // Inbound: rolls received and stored, grouped by container in the summary.
+  //   ?include=inspection_back → also the rolls that came back from inspection
+  //   (type «inspection_back»): yards / meters = the balance measured by inspection,
+  //   yards_before = what the roll had before, inspection_result = approved / rejected.
+  //   Without it the answer is the same as before (dashboard, CEO «Hoy»).
   app.get(`${BASE}/reports/inbound`, authenticateToken, withClient(async (req, res, client) => {
     const { from, to } = dateRange(req);
-    const { rows } = await client.query(
+    const withBack = String(req.query.include || "").split(",").includes("inspection_back");
+    const { rows: received } = await client.query(
       `SELECT ${MOVE_COLS} ${MOVE_JOINS}
         WHERE m.type = 'received' AND m.created_at::date BETWEEN $1 AND $2
           AND NOT EXISTS (SELECT 1 FROM fabric_roll_movements u2
@@ -4555,6 +4560,30 @@ function registerFabricWarehouse(app, deps) {
         ORDER BY m.created_at DESC`,
       [from, to]
     );
+    let back = [];
+    if (withBack) {
+      // Movement + its balance record (Inspección › Recibir writes both in the same
+      // transaction, so they share created_at). Older returns without a balance keep
+      // the roll's yards.
+      back = (await client.query(
+        `SELECT ${MOVE_COLS},
+                COALESCE(ir.box_code, m.to_box_code) AS box_code,
+                COALESCE(ir.result, m.reason) AS inspection_result,
+                ir.yards_before, ir.meters_before, ir.yards_balance, ir.meters_balance, ir.note AS inspection_note
+           ${MOVE_JOINS}
+           LEFT JOIN LATERAL (SELECT * FROM fabric_inspection_returns x
+                               WHERE x.roll_id = m.roll_id AND x.created_at = m.created_at
+                               ORDER BY x.id DESC LIMIT 1) ir ON TRUE
+          WHERE m.type = 'inspection_back' AND m.created_at::date BETWEEN $1 AND $2
+          ORDER BY m.created_at DESC`,
+        [from, to]
+      )).rows.map((r) => ({
+        ...r,
+        yards: r.yards_balance ?? r.yards,
+        meters: r.meters_balance ?? r.meters,
+      }));
+    }
+    const rows = [...received, ...back].sort((a, b) => new Date(b.moved_at) - new Date(a.moved_at));
     // byContainer = per division (A–E); byBox = per container (F01…).
     const byContainer = {};
     const byBox = {};
@@ -4570,13 +4599,15 @@ function registerFabricWarehouse(app, deps) {
       byBox[b].yards += Number(r.yards) || 0;
       byBox[b].meters += Number(r.meters) || 0;
     }
+    const tot = (list) => ({
+      rolls: list.length,
+      yards: list.reduce((s, r) => s + (Number(r.yards) || 0), 0),
+      meters: list.reduce((s, r) => s + (Number(r.meters) || 0), 0),
+    });
     res.json({
       success: true, from, to, rows,
-      totals: {
-        rolls: rows.length,
-        yards: rows.reduce((s, r) => s + (Number(r.yards) || 0), 0),
-        meters: rows.reduce((s, r) => s + (Number(r.meters) || 0), 0),
-      },
+      totals: tot(rows),
+      ...(withBack ? { byType: { received: tot(received), inspection_back: tot(back) } } : {}),
       byContainer: Object.values(byContainer),
       byBox: Object.values(byBox).sort((a, b) => b.rolls - a.rolls),
     });
