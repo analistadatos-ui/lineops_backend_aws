@@ -1013,6 +1013,16 @@ async function initSchema({ pool, setSchema }) {
     // Optional physical position of a location in its rack (CEO container view).
     await client.query("ALTER TABLE fabric_locations ADD COLUMN IF NOT EXISTS rack_level INT;");
     await client.query("ALTER TABLE fabric_locations ADD COLUMN IF NOT EXISTS rack_slot INT;");
+    // Audit alerts (Inventario › Auditoría): which audits with differences each user
+    // has already looked at. An audit not in here is a new alert for that user.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS fabric_audit_alert_seen(
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        audit_id BIGINT NOT NULL REFERENCES fabric_inventory_audits(id) ON DELETE CASCADE,
+        seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (user_id, audit_id)
+      );
+    `);
 
     // Audit names: AR-00001 (daily recurring task) and AE-00001 (spontaneous audit).
     await client.query("CREATE SEQUENCE IF NOT EXISTS ci_recurrent_code_seq;");
@@ -3835,6 +3845,67 @@ function registerFabricWarehouse(app, deps) {
     });
   }));
 
+  // ----------------------------------------------------------------------
+  //  RACK + ALERTS for the warehouse (Inventario › Auditoría)
+  // ----------------------------------------------------------------------
+  // The warehouse team does not audit; it sees, rack by rack, whether the last audit
+  // of each container matched, and gets an alert when an audit finds differences.
+  //   GET  /audits/rack             the same racks as /control-internal/rack, any role
+  //   GET  /audits/alerts?days=30   closed audits with faltantes / sobrantes /
+  //                                 desconocidos, newest first. Per audit:
+  //                                   seen       this user already opened it
+  //                                   latest     it is the last closed audit of its container
+  //                                   extra_open sobrantes still in stock elsewhere (to move)
+  //   POST /audits/alerts/seen      { ids } mark those audits as seen
+  //                                 { days } (no ids) mark every alert of the period
+  app.get(`${BASE}/audits/rack`, authenticateToken, withClient(async (req, res, client) => {
+    res.json({ success: true, ...(await rackData(client, req)) });
+  }));
+
+  app.get(`${BASE}/audits/alerts`, authenticateToken, withClient(async (req, res, client) => {
+    const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
+    const { rows } = await client.query(
+      `SELECT a.id, a.audit_code, a.kind, a.box_id, a.box_code, a.location_code, a.container_code,
+              a.finished_at, a.accuracy, a.expected, a.found, a.missing, a.extra, a.unknown,
+              COALESCE(uf.full_name, us.full_name) AS audit_by,
+              (SELECT COUNT(*)::int FROM fabric_inventory_audit_items i JOIN fabric_rolls r ON r.id = i.roll_id
+                WHERE i.audit_id = a.id AND i.result = 'extra' AND i.fixed_at IS NULL AND r.status = 'in_stock') AS extra_open,
+              NOT EXISTS (SELECT 1 FROM fabric_inventory_audits n
+                           WHERE n.box_id = a.box_id AND n.status = 'closed' AND n.finished_at > a.finished_at) AS latest,
+              (s.audit_id IS NOT NULL) AS seen
+         FROM fabric_inventory_audits a
+         LEFT JOIN users us ON us.id = a.started_by
+         LEFT JOIN users uf ON uf.id = a.finished_by
+         LEFT JOIN fabric_audit_alert_seen s ON s.audit_id = a.id AND s.user_id = $2
+        WHERE a.status = 'closed' AND (a.missing + a.extra + a.unknown) > 0
+          AND a.finished_at >= now() - ($1 || ' days')::interval
+        ORDER BY a.finished_at DESC
+        LIMIT 200`,
+      [String(days), req.user?.id || 0]
+    );
+    const alerts = rows.map((a) => ({ ...a, accuracy: a.accuracy == null ? null : Number(a.accuracy) }));
+    res.json({ success: true, days, alerts, unseen: alerts.filter((a) => !a.seen && a.latest).length });
+  }));
+
+  app.post(`${BASE}/audits/alerts/seen`, authenticateToken, withClient(async (req, res, client) => {
+    const userId = req.user?.id;
+    if (!userId) return fail(res, 401, "Sesión no válida.");
+    const ids = idList(req.body?.ids);
+    const days = Math.min(365, Math.max(1, parseInt(req.body?.days, 10) || 30));
+    const r = ids.length
+      ? await client.query(
+        `INSERT INTO fabric_audit_alert_seen(user_id, audit_id)
+         SELECT $1, a.id FROM fabric_inventory_audits a WHERE a.id = ANY($2::bigint[])
+         ON CONFLICT DO NOTHING`, [userId, ids])
+      : await client.query(
+        `INSERT INTO fabric_audit_alert_seen(user_id, audit_id)
+         SELECT $1, a.id FROM fabric_inventory_audits a
+          WHERE a.status = 'closed' AND (a.missing + a.extra + a.unknown) > 0
+            AND a.finished_at >= now() - ($2 || ' days')::interval
+         ON CONFLICT DO NOTHING`, [userId, String(days)]);
+    res.json({ success: true, marked: r.rowCount });
+  }));
+
   app.get(`${BASE}/audits`, authenticateToken, withClient(async (req, res, client) => {
     const ok = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || "");
     const where = [], params = [];
@@ -4333,6 +4404,14 @@ function registerFabricWarehouse(app, deps) {
 
   app.get(`${BASE}/control-internal/rack`, authenticateToken, withClient(async (req, res, client) => {
     if (!CI_ROLES.includes(req.user?.role)) return fail(res, 403, "Sin acceso a control interno.");
+    res.json({ success: true, ...(await rackData(client, req)) });
+  }));
+
+  // Racks for /control-internal/rack (CEO) and /audits/rack (warehouse). Per cell, besides
+  // the container and its last audits: audit_by (who did the last audit), extra_open
+  // (sobrantes of that audit still in stock in another container, i.e. still to move)
+  // and open_audit_id (an audit of that container is being counted right now).
+  async function rackData(client, req) {
     const rows = (await client.query(
       `SELECT l.id AS location_id, l.code AS location_code, l.rack_level, l.rack_slot,
               c.id AS division_id, c.code AS division_code, c.name AS division_name,
@@ -4340,7 +4419,12 @@ function registerFabricWarehouse(app, deps) {
               (SELECT COUNT(*)::int FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS stored,
               (SELECT COALESCE(SUM(r.yards), 0) FROM fabric_rolls r WHERE r.box_id = b.id AND r.status = 'in_stock') AS yards,
               la.id AS audit_id, la.audit_code, la.kind AS audit_kind, la.accuracy, la.finished_at,
-              la.missing, la.extra, la.unknown,
+              la.expected, la.found, la.missing, la.extra, la.unknown,
+              COALESCE(luf.full_name, lus.full_name) AS audit_by,
+              (SELECT COUNT(*)::int FROM fabric_inventory_audit_items i JOIN fabric_rolls r ON r.id = i.roll_id
+                WHERE i.audit_id = la.id AND i.result = 'extra' AND i.fixed_at IS NULL AND r.status = 'in_stock') AS extra_open,
+              (SELECT o.id FROM fabric_inventory_audits o WHERE o.box_id = b.id AND o.status = 'open'
+                ORDER BY o.id DESC LIMIT 1) AS open_audit_id,
               la.started_by AS la_started_by, la.finished_by AS la_finished_by,
               ci.started_by AS ci_started_by, ci.finished_by AS ci_finished_by,
               ci.id AS ci_audit_id, ci.audit_code AS ci_audit_code, ci.kind AS ci_kind,
@@ -4354,6 +4438,8 @@ function registerFabricWarehouse(app, deps) {
                              ORDER BY bx.id LIMIT 1) b ON TRUE
          LEFT JOIN LATERAL (SELECT * FROM fabric_inventory_audits a WHERE a.box_id = b.id AND a.status = 'closed'
                              ORDER BY a.finished_at DESC LIMIT 1) la ON TRUE
+         LEFT JOIN users lus ON lus.id = la.started_by
+         LEFT JOIN users luf ON luf.id = la.finished_by
          LEFT JOIN LATERAL (SELECT * FROM fabric_inventory_audits a WHERE a.box_id = b.id AND a.status = 'closed'
                                AND a.kind IN ('recurrente', 'espontanea', 'reetiquetado')
                              ORDER BY a.finished_at DESC LIMIT 1) ci ON TRUE
@@ -4391,10 +4477,11 @@ function registerFabricWarehouse(app, deps) {
     divisions.forEach((d) => d.cells.forEach((c) => {
       c.audit_viewable = canOpenAudit(req, c.audit_id, c.la_started_by, c.la_finished_by);
       c.ci_audit_viewable = canOpenAudit(req, c.ci_audit_id, c.ci_started_by, c.ci_finished_by);
+      c.accuracy = c.accuracy == null ? null : Number(c.accuracy);
       delete c.la_started_by; delete c.la_finished_by; delete c.ci_started_by; delete c.ci_finished_by;
     }));
-    res.json({ success: true, levels: CI_RACK_LEVELS, divisions });
-  }));
+    return { levels: CI_RACK_LEVELS, divisions };
+  }
 
   // ======================================================================
   //  RETURN TO SUPPLIER
